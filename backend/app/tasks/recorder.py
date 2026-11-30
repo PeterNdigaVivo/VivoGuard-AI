@@ -18,7 +18,7 @@ deletes source windows after the configured retention period. Recording is
 substream, stream-copy (no re-encode), fragmented-mp4 so an in-progress file
 stays seekable for alert-clip extraction:
     ffmpeg -rtsp_transport <saved_mode> -i <sub_url> -t <secs> -c copy \
-           -movflags +frag_keyframe+empty_moov -y out.mp4
+           -movflags +frag_keyframe+empty_moov -n out.mp4
 
 Scheduling uses an interval TICK + EAT-clock gate (NOT crontab): the beat
 worker fires recorder.tick every 60s; window start/end/delete is driven off
@@ -42,6 +42,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from stat import S_ISREG
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import redis
 from sqlalchemy import or_
@@ -118,15 +119,8 @@ def _alert_clips_root() -> Path:
 
 
 def _recording_path(out_dir: Path, camera_id: int) -> Path:
-    """Return a non-destructive path for a recording segment.
-
-    A recorder restart can happen inside the same named time window. Reusing
-    camera_id.mp4 with ffmpeg -y would truncate the pre-restart evidence.
-    """
-    base = out_dir / f"{camera_id}.mp4"
-    if not base.exists():
-        return base
-    return out_dir / f"{camera_id}_{time.time_ns()}.mp4"
+    """Give every attempt its own path, even before any recorder opens it."""
+    return out_dir / f"{camera_id}_{uuid4().hex}.mp4"
 
 
 def _current_window(now_eat: datetime):
@@ -262,7 +256,7 @@ def _start_camera(db, r, cam, window_id: str, seconds: int) -> bool:
         "-rtsp_transport", transport, "-i", url,
         "-t", str(seconds), "-c", "copy",
         "-movflags", "+frag_keyframe+empty_moov",
-        "-y", str(out_path),
+        "-n", str(out_path),
     ]
     try:
         # Detached so it isn't reaped when the tick task returns; it lives

@@ -82,9 +82,14 @@ def test_started_camera_uses_saved_transport_and_tracks_full_runtime(
     assert _start_camera(_Db(), _Redis(), camera, "window", seconds)
     args = spawn.call_args.args[0]
     assert args[args.index("-rtsp_transport") + 1] == expected_flag
+    assert args[-2] == "-n"
+    output = Path(args[-1])
+    assert output.parent == tmp_path / "window" / "3"
+    assert output.name.startswith("7_")
+    assert output.suffix == ".mp4"
     assert writes == [(
         "vg:recording:pid:7",
-        {"pid": 321, "window_id": "window", "path": str(tmp_path / "window" / "3" / "7.mp4")},
+        {"pid": 321, "window_id": "window", "path": str(output)},
         {"ex": seconds + 10 * 60},
     )]
 
@@ -135,7 +140,9 @@ def test_window_start_continues_when_one_store_output_path_is_blocked(
     assert recorder._start_window(db, redis, "window", 600) == 1
 
     assert spawn.call_count == 1
-    assert spawn.call_args.args[0][-1] == str(tmp_path / "window" / "4" / "8.mp4")
+    output = Path(spawn.call_args.args[0][-1])
+    assert output.parent == tmp_path / "window" / "4"
+    assert output.name.startswith("8_")
     watcher.assert_called_once_with(proc, 8, redis)
     assert db.add.call_args.args[0].camera_id == 8
     db.commit.assert_called_once_with()
@@ -316,6 +323,15 @@ def test_after_hours_windows_are_bounded_and_date_stamped() -> None:
     evening = _current_window(_at(23, 59))
     assert midnight is not None and midnight[:2] == ("20260821_0000", 25200)
     assert evening is not None and evening[:2] == ("20260821_2000", 14400)
+
+
+def test_recording_attempts_have_distinct_paths_before_files_exist(tmp_path) -> None:
+    first = _recording_path(tmp_path, 7)
+    second = _recording_path(tmp_path, 7)
+
+    assert first != second
+    assert not first.exists()
+    assert not second.exists()
 
 
 def test_restart_uses_continuation_path_without_truncating_source(tmp_path) -> None:
