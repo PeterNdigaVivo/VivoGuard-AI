@@ -4,6 +4,9 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from psycopg.errors import InsufficientPrivilege, UndefinedColumn
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import ProgrammingError
 
 from streamer.streamer import main as streamer_main
 
@@ -83,6 +86,51 @@ def test_unknown_override_shape_is_preserved(monkeypatch) -> None:
     url = "rtsp://example.test/custom/main"
 
     assert streamer_main._prefer_substream_override(url, "generic") == url
+
+
+def test_camera_query_excludes_soft_deleted_cameras_even_when_ai_enabled(monkeypatch):
+    monkeypatch.setattr(streamer_main, "SHARD_COUNT", 2)
+    monkeypatch.setattr(streamer_main, "SHARD_INDEX", 1)
+    columns = [column for column in streamer_main._CAMERA_COLUMNS if column != "is_deleted"]
+    engine = create_engine("sqlite://")
+    with engine.begin() as db:
+        db.execute(text(f"CREATE TABLE cameras ({', '.join(columns)}, is_deleted BOOLEAN)"))
+        db.execute(text(
+            "INSERT INTO cameras (id, ai_enabled, is_deleted) VALUES "
+            "(1, true, false), (3, true, true), (5, false, false), (7, false, true), "
+            "(8, true, false)"
+        ))
+
+        assert [row["id"] for row in streamer_main._query_active_cameras(db)] == [1]
+
+
+def test_camera_query_supports_legacy_schema_without_soft_delete(monkeypatch):
+    monkeypatch.setattr(streamer_main, "SHARD_COUNT", 1)
+    monkeypatch.setattr(streamer_main, "SHARD_INDEX", 0)
+    db = Mock()
+    result = Mock()
+    result.mappings.return_value.all.return_value = [{"id": 1, "ai_enabled": True}]
+    missing = UndefinedColumn('column "is_deleted" does not exist')
+    db.execute.side_effect = [ProgrammingError(None, None, missing), result]
+
+    assert streamer_main._query_active_cameras(db) == [{"id": 1, "ai_enabled": True}]
+
+    first, second = [str(call.args[0]) for call in db.execute.call_args_list]
+    assert "is_deleted" in first
+    assert "is_deleted" not in second
+    assert "WHERE ai_enabled = true" in second
+    db.rollback.assert_called_once_with()
+
+
+def test_camera_query_does_not_skip_soft_delete_filter_on_permission_error():
+    db = Mock()
+    denied = InsufficientPrivilege('permission denied for column "is_deleted"')
+    db.execute.side_effect = ProgrammingError(None, None, denied)
+
+    with pytest.raises(ProgrammingError):
+        streamer_main._query_active_cameras(db)
+
+    db.execute.assert_called_once()
 
 
 class _HealthBuffer:

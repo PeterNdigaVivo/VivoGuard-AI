@@ -222,7 +222,7 @@ _CAMERA_COLUMNS = [
     "username", "password_encrypted", "channel_number",
     "rtsp_url_override", "inference_fps", "ai_enabled",
     "transport", "snapshot_url_override",
-    "rtsp_transport",
+    "rtsp_transport", "is_deleted",
 ]
 
 
@@ -266,8 +266,9 @@ def _query_active_cameras(db) -> list[dict]:
     shard_where = "AND MOD(id, :shard_count) = :shard_index"
     params = {"shard_count": SHARD_COUNT, "shard_index": SHARD_INDEX}
     while True:
+        active_where = "AND is_deleted IS FALSE" if "is_deleted" in cols else ""
         sql = (f"SELECT {', '.join(cols)} FROM cameras "
-               f"WHERE ai_enabled = true {shard_where}")
+               f"WHERE ai_enabled = true {active_where} {shard_where}")
         try:
             rows = db.execute(text(sql), params).mappings().all()
             return [dict(r) for r in rows]
@@ -284,6 +285,11 @@ def _query_active_cameras(db) -> list[dict]:
                 if c == "id":
                     continue
                 if f'column "{c}"' in msg or f'column cameras.{c}' in msg:
+                    # Only an actual legacy schema can omit the deletion filter.
+                    if c == "is_deleted" and (
+                        getattr(getattr(e, "orig", None), "sqlstate", None) != "42703"
+                    ):
+                        break
                     dropped = c
                     break
             if dropped is None:
