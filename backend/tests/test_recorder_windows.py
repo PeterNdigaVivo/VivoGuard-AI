@@ -574,6 +574,51 @@ class _RepairRedis(_RecorderHealthRedis):
         self.values.pop(key, None)
 
 
+@pytest.mark.parametrize("has_media", [False, True])
+def test_repair_closes_only_dead_attempt_even_without_a_fresh_frame(
+    monkeypatch, tmp_path, has_media,
+) -> None:
+    started = datetime.now(timezone.utc) - timedelta(minutes=5)
+    last_write = started + timedelta(minutes=2)
+    dead_path = tmp_path / "dead.mp4"
+    if has_media:
+        dead_path.write_bytes(b"partial recording")
+        os.utime(dead_path, (last_write.timestamp(), last_write.timestamp()))
+    current_path = tmp_path / "different-attempt.mp4"
+    with _session() as db:
+        clips = [
+            RecordingClip(camera_id=2, window_id=window, file_path=str(path),
+                          started_at=started, status="recording")
+            for window, path in (
+                ("current", dead_path), ("current", current_path), ("previous", dead_path),
+            )
+        ]
+        db.add_all(clips)
+        db.commit()
+        redis = _RepairRedis()
+        redis.live_frames.clear()
+        redis.values["vg:recording:pid:2"] = json.dumps({
+            "pid": 102, "window_id": "current", "path": str(dead_path),
+        })
+        monkeypatch.setattr(recorder, "_key_cameras", lambda _db: [SimpleNamespace(id=2)])
+        monkeypatch.setattr(recorder, "_pid_is_ffmpeg", lambda pid: pid == 101)
+        start = Mock()
+        monkeypatch.setattr(recorder, "_start_camera", start)
+
+        assert _repair_missing_recordings(db, redis, "current", 600) == 0
+        assert _repair_missing_recordings(db, redis, "current", 600) == 0
+
+        assert clips[0].status == "completed"
+        expected_end = last_write if has_media else started
+        assert abs((_as_utc_for_test(clips[0].ended_at) - expected_end).total_seconds()) < 1
+        assert [(clip.status, clip.ended_at) for clip in clips[1:]] == [
+            ("recording", None), ("recording", None),
+        ]
+        assert not redis.locks
+        assert not redis.deleted
+        start.assert_not_called()
+
+
 def test_repairs_only_missing_live_recorders_with_retry_bound(monkeypatch) -> None:
     cameras = [
         SimpleNamespace(id=camera_id, store_id=1) for camera_id in range(1, 4)
@@ -590,6 +635,7 @@ def test_repairs_only_missing_live_recorders_with_retry_bound(monkeypatch) -> No
             self.commits += 1
 
     db = _Db()
+    monkeypatch.setattr(recorder, "_close_dead_recording_attempts", Mock())
     monkeypatch.setattr(
         "app.tasks.recorder._key_cameras", lambda _db: cameras,
     )
@@ -672,6 +718,7 @@ def test_repairs_proven_recorder_without_streamer_frame(
     proof_key = "vg:recording:proven:2"
     redis.values[proof_key] = proof
     redis.ttl = Mock(return_value=ttl)
+    monkeypatch.setattr(recorder, "_close_dead_recording_attempts", Mock())
     started = []
 
     class _Db:

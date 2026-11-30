@@ -476,20 +476,27 @@ def _any_recording_alive(r) -> bool:
 
 def _recording_coverage_ids(
     r, window_id: str, expected_ids: set[int],
-) -> tuple[set[int], set[int]]:
-    """Return expected camera IDs with fresh output and with live processes."""
+) -> tuple[set[int], set[int], set[str]]:
+    """Return fresh camera IDs, live process camera IDs and dead attempt paths."""
     active_ids: set[int] = set()
     live_process_ids: set[int] = set()
+    dead_paths: set[str] = set()
     for key in r.scan_iter(match="vg:recording:pid:*", count=200):
         try:
             item = json.loads(r.get(key) or "{}")
             camera_id = int(str(key).rsplit(":", 1)[-1])
-            if (camera_id in expected_ids
-                    and str(item.get("window_id") or "") == window_id
-                    and _pid_is_ffmpeg(int(item.get("pid") or 0))):
+            if camera_id not in expected_ids or item.get("window_id") != window_id:
+                continue
+            pid = int(item.get("pid") or 0)
+            path = str(item.get("path") or "")
+            if pid <= 0:
+                continue
+            if _pid_is_ffmpeg(pid):
                 live_process_ids.add(camera_id)
-                if _recording_output_has_data(str(item.get("path") or "")):
+                if _recording_output_has_data(path):
                     active_ids.add(camera_id)
+            elif path:
+                dead_paths.add(path)
         except Exception:
             continue
     # Preserve evidence that these independent recorders worked in the
@@ -508,7 +515,7 @@ def _recording_coverage_ids(
             # Health collection must remain read-safe even when Redis is
             # briefly unable to persist the recovery hint.
             pass
-    return active_ids, live_process_ids
+    return active_ids, live_process_ids, dead_paths
 
 
 def _recording_output_has_data(path: str, *, now: float | None = None) -> bool:
@@ -565,9 +572,9 @@ def _recording_health_snapshot(db, r, window_id: str | None, *,
         {int(camera.id) for camera in _key_cameras(db)}
         if window_id else set()
     )
-    active_ids, live_process_ids = (
+    active_ids, live_process_ids, _ = (
         _recording_coverage_ids(r, window_id, expected_ids)
-        if window_id else (set(), set())
+        if window_id else (set(), set(), set())
     )
     # A vg:frame key proves fresh pixels reached the streamer within its
     # short TTL. Its absence does not prove the camera/NVR feed is offline:
@@ -705,6 +712,12 @@ def _recording_end_from_file(clip, *, closed_at: datetime) -> datetime:
     return started
 
 
+def _finalize_recording_rows(rows, *, closed_at: datetime) -> None:
+    for clip in rows:
+        clip.status = "completed"
+        clip.ended_at = _recording_end_from_file(clip, closed_at=closed_at)
+
+
 def _close_window(db, window_id: str, *, ended_at: datetime | None = None) -> int:
     """Finalise a source window without destroying recoverable evidence."""
     from app.models import RecordingClip
@@ -713,9 +726,7 @@ def _close_window(db, window_id: str, *, ended_at: datetime | None = None) -> in
               .filter(RecordingClip.window_id == window_id,
                       RecordingClip.status == "recording")
               .all())
-    for clip in rows:
-        clip.status = "completed"
-        clip.ended_at = _recording_end_from_file(clip, closed_at=closed_at)
+    _finalize_recording_rows(rows, closed_at=closed_at)
     db.commit()
     log.info("Completed recording window %s (%d camera files retained)",
              window_id, len(rows))
@@ -734,10 +745,22 @@ def _close_stale_camera_recordings(
                      RecordingClip.window_id == window_id,
                      RecordingClip.status == "recording")
              .all())
-    for clip in rows:
-        clip.status = "completed"
-        clip.ended_at = _recording_end_from_file(clip, closed_at=now_utc)
+    _finalize_recording_rows(rows, closed_at=now_utc)
     return len(rows)
+
+
+def _close_dead_recording_attempts(db, window_id: str, dead_paths: set[str]) -> None:
+    """Close exact dead attempts even when their cameras cannot be retried."""
+    from app.models import RecordingClip
+
+    if not dead_paths:
+        return
+    rows = (db.query(RecordingClip)
+            .filter(RecordingClip.window_id == window_id,
+                    RecordingClip.status == "recording",
+                    RecordingClip.file_path.in_(dead_paths))
+            .all())
+    _finalize_recording_rows(rows, closed_at=datetime.now(timezone.utc))
 
 
 def _repair_missing_recordings(
@@ -745,7 +768,8 @@ def _repair_missing_recordings(
 ) -> int:
     """Restart only missing live-camera recorders, with bounded retries."""
     cameras = {int(camera.id): camera for camera in _key_cameras(db)}
-    active_ids, _ = _recording_coverage_ids(r, window_id, set(cameras))
+    active_ids, _, dead_paths = _recording_coverage_ids(r, window_id, set(cameras))
+    _close_dead_recording_attempts(db, window_id, dead_paths)
     repaired = 0
     for camera_id in sorted(set(cameras) - active_ids):
         # Do not create futile rows for an offline feed, and do not retry a
