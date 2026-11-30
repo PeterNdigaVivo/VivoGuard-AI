@@ -311,9 +311,12 @@ def test_open_clip_falls_back_to_event_recording_after_entrance_failure(
 
 
 @pytest.mark.parametrize(
-    "failure", [None, "ffmpeg", "timeout", "checksum", "audio_only", "zero_frames"],
+    "scenario", [
+        "complete", "ffmpeg", "timeout", "checksum", "audio_only", "zero_frames",
+        "ends_before_event", "active_short", "active_ready",
+    ],
 )
-def test_extraction_publishes_only_a_hashed_video_encode(monkeypatch, tmp_path, failure):
+def test_extraction_publishes_only_usable_hashed_video(monkeypatch, tmp_path, scenario):
     event_ts = datetime(2026, 8, 25, 9, 0, tzinfo=timezone.utc)
     alert = SimpleNamespace(id=1)
     published = tmp_path / "1.mp4"
@@ -330,22 +333,33 @@ def test_extraction_publishes_only_a_hashed_video_encode(monkeypatch, tmp_path, 
         ended_at=event_ts + timedelta(minutes=1), status="completed",
     )
 
+    if scenario in {"active_short", "active_ready"}:
+        clip.ended_at = None
+        clip.status = "recording"
+
     encoded = b"new encoded clip"
 
     def encode(cmd, **kwargs):
+        if cmd[0] == "ffprobe":
+            assert cmd[cmd.index("-select_streams") + 1] == "v:0"
+            duration = {
+                "ends_before_event": b"4.0",
+                "active_short": b"18.0",
+            }.get(scenario, b"30.0")
+            return SimpleNamespace(returncode=0, stdout=duration)
         assert cmd[cmd.index("-progress") + 1] == "pipe:1"
         assert kwargs["stdout"] == recorder.subprocess.PIPE
         staged = Path(cmd[-1])
         assert staged.parent.parent == tmp_path
         staged.write_bytes(encoded)
         assert published.read_bytes() == previous_bytes
-        if failure == "timeout":
+        if scenario == "timeout":
             raise recorder.subprocess.TimeoutExpired(cmd, 180)
         progress = {
             "audio_only": b"total_size=200\nprogress=end\n",
             "zero_frames": b"frame=0\nprogress=continue\nframe=  0\nprogress=end\n",
-        }.get(failure, b"frame=0\nprogress=continue\nframe=  5\nprogress=end\n")
-        return SimpleNamespace(returncode=int(failure == "ffmpeg"), stdout=progress)
+        }.get(scenario, b"frame=0\nprogress=continue\nframe=  5\nprogress=end\n")
+        return SimpleNamespace(returncode=int(scenario == "ffmpeg"), stdout=progress)
 
     def fail_checksum(_path):
         raise OSError("unreadable staged clip")
@@ -353,13 +367,14 @@ def test_extraction_publishes_only_a_hashed_video_encode(monkeypatch, tmp_path, 
     monkeypatch.setattr(recorder, "_alert_clips_root", lambda: tmp_path)
     monkeypatch.setattr(recorder.settings, "incident_foundations_enabled", False)
     monkeypatch.setattr(recorder.subprocess, "run", encode)
-    if failure == "checksum":
+    if scenario == "checksum":
         monkeypatch.setattr(recorder, "_sha256_file", fail_checksum)
 
     db = Mock()
-    assert recorder._extract_one(db, alert, event, clip, event_ts) is (failure is None)
+    should_publish = scenario in {"complete", "active_ready"}
+    assert recorder._extract_one(db, alert, event, clip, event_ts) is should_publish
     assert set(tmp_path.iterdir()) == {published, source}
-    if failure is None:
+    if should_publish:
         assert published.read_bytes() == encoded
         assert event.extra["alert_clip_sha256"] == sha256(encoded).hexdigest()
         assert event.extra["alert_clip_source_recording_id"] == clip.id
@@ -370,7 +385,33 @@ def test_extraction_publishes_only_a_hashed_video_encode(monkeypatch, tmp_path, 
         db.commit.assert_not_called()
 
 
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="FFmpeg is not installed")
+@pytest.mark.parametrize("detection_type", ["intrusion", "shop_open_close"])
+def test_recent_event_waits_for_post_event_window(monkeypatch, tmp_path, detection_type):
+    now = datetime(2026, 8, 25, 9, 0, tzinfo=timezone.utc)
+    event_ts = now - timedelta(seconds=5)
+    monkeypatch.setattr(recorder, "datetime", SimpleNamespace(now=lambda _tz: now))
+    event = SimpleNamespace(camera_id=2, detection_type=detection_type, extra={})
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"recording in progress")
+    clip = RecordingClip(
+        id=3, camera_id=2, window_id="source", file_path=str(source),
+        started_at=event_ts - timedelta(minutes=1), status="recording",
+    )
+    encode = Mock(return_value=SimpleNamespace(returncode=1))
+    monkeypatch.setattr(recorder.subprocess, "run", encode)
+    monkeypatch.setattr(recorder, "_alert_clips_root", lambda: tmp_path)
+    db = Mock()
+
+    assert not recorder._extract_one(db, SimpleNamespace(id=1), event, clip, event_ts)
+    encode.assert_not_called()
+    db.commit.assert_not_called()
+    assert event.extra == {}
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="FFmpeg and ffprobe are required",
+)
 @pytest.mark.parametrize("with_video", [True, False], ids=["video", "audio_only"])
 def test_clip_publish_checks_encoded_video_frames(monkeypatch, tmp_path, with_video):
     source = tmp_path / "source.mp4"

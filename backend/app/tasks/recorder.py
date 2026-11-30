@@ -32,6 +32,7 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import signal
@@ -923,6 +924,23 @@ def tick() -> None:
 # ── Alert clip extraction ─────────────────────────────────────────────────
 
 
+def _encoded_video_duration(path: Path) -> float | None:
+    """Measure the output video stream independently of any audio track."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+    )
+    if result.returncode:
+        return None
+    try:
+        duration = float(result.stdout.strip())
+    except ValueError:
+        return None
+    return duration if math.isfinite(duration) and duration > 0 else None
+
+
 def _extract_one(db, alert, ev, clip, ev_ts) -> bool:
     """Cut + re-encode ONE alert clip from `clip` and stamp
     extra.alert_clip_path. Shared by the fast-path join pass and the
@@ -940,15 +958,18 @@ def _extract_one(db, alert, ev, clip, ev_ts) -> bool:
             alert.id, ev.camera_id, getattr(clip, "camera_id", None),
         )
         return False
-    started = clip.started_at
-    if started.tzinfo is None:
-        started = started.replace(tzinfo=timezone.utc)
     if (ev.detection_type or "") == "shop_open_close":
         pre_buffer, post_buffer = 45, 15      # approach + door opening
     else:
         pre_buffer, post_buffer = 10, 20
+    event_at = _as_utc(ev_ts)
+    if datetime.now(timezone.utc) < event_at + timedelta(seconds=post_buffer):
+        return False
     dur = pre_buffer + post_buffer
-    offset = max(0, int((ev_ts - started).total_seconds()) - pre_buffer)
+    event_offset = (event_at - _as_utc(clip.started_at)).total_seconds()
+    offset = max(0, int(event_offset) - pre_buffer)
+    event_position = event_offset - offset
+    post_window_duration = min(dur, event_position + post_buffer)
     out = _alert_clips_root() / f"{alert.id}.mp4"
     try:
         # Keep failed and in-flight encodes away from the published path.
@@ -975,6 +996,13 @@ def _extract_one(db, alert, ev, clip, ev_ts) -> bool:
             )
             if not frame_count.isdigit() or int(frame_count) == 0:
                 log.warning("recorder: clip encode produced no verified video frames alert=%s", alert.id)
+                return False
+            video_duration = _encoded_video_duration(staged)
+            if video_duration is None or video_duration <= event_position:
+                return False
+            # An open fragmented recording may need another write before the
+            # post-event footage can be encoded. Allow one second for rounding.
+            if clip.ended_at is None and video_duration + 1 < post_window_duration:
                 return False
             digest = _sha256_file(staged)
             staged.replace(out)
