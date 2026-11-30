@@ -676,8 +676,9 @@ async def auto_failover(payload: AutoFailoverIn,
 @router.patch("/{camera_id}", response_model=CameraOut)
 def update_camera(camera_id: int, patch: CameraUpdate, db: Session = Depends(get_db),
                   _u: User = Depends(require_role("admin", "operator"))):
-    cam = db.get(Camera, camera_id)
-    if not cam:
+    # Serialize edits with deletion and explicit restoration of this row.
+    cam = db.get(Camera, camera_id, with_for_update=True)
+    if not cam or cam.is_deleted:
         raise HTTPException(404, "camera not found")
     for k, v in patch.model_dump(exclude_unset=True).items():
         setattr(cam, k, v)
@@ -689,7 +690,7 @@ def update_camera(camera_id: int, patch: CameraUpdate, db: Session = Depends(get
 @router.delete("/{camera_id}")
 def delete_camera(camera_id: int, db: Session = Depends(get_db),
                   _u: User = Depends(require_role("admin"))):
-    cam = db.get(Camera, camera_id)
+    cam = db.get(Camera, camera_id, with_for_update=True)
     if not cam or cam.is_deleted:
         raise HTTPException(404, "camera not found")
     # Keep the row and all dependent zones/config/history recoverable. Logs are
@@ -726,7 +727,7 @@ def delete_camera(camera_id: int, db: Session = Depends(get_db),
 def restore_camera(camera_id: int, db: Session = Depends(get_db),
                    _u: User = Depends(require_role("admin"))):
     """Restore a soft-deleted camera with zones, config and history intact."""
-    cam = db.get(Camera, camera_id)
+    cam = db.get(Camera, camera_id, with_for_update=True)
     if not cam:
         raise HTTPException(404, "camera not found")
     if not cam.is_deleted:

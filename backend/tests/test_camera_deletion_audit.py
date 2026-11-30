@@ -4,7 +4,11 @@ from __future__ import annotations
 import logging
 from types import SimpleNamespace
 
-from app.api.cameras import delete_camera, restore_camera
+import pytest
+from fastapi import HTTPException
+
+from app.api.cameras import delete_camera, restore_camera, update_camera
+from app.schemas.camera import CameraUpdate
 
 
 class _FakeSession:
@@ -12,9 +16,14 @@ class _FakeSession:
         self.camera = camera
         self.deleted = None
         self.committed = False
+        self.row_locked = False
 
-    def get(self, _model, camera_id):
+    def get(self, _model, camera_id, *, with_for_update=False):
+        self.row_locked = with_for_update
         return self.camera if camera_id == self.camera.id else None
+
+    def refresh(self, _camera):
+        pass
 
     def delete(self, camera):
         self.deleted = camera
@@ -54,6 +63,7 @@ def test_delete_camera_logs_actor_and_nonsecret_camera_identity(caplog) -> None:
         result = delete_camera(255, db=db, _u=user)
 
     assert result == {"deleted": 255}
+    assert db.row_locked
     assert db.deleted is None
     assert db.committed is True
     assert camera.is_deleted is True
@@ -92,9 +102,32 @@ def test_restore_camera_reactivates_preserved_record(caplog) -> None:
         result = restore_camera(255, db=db, _u=user)
 
     assert result == {"restored": 255}
+    assert db.row_locked
     assert db.committed is True
     assert camera.is_deleted is False
     assert camera.status == "pending"
     assert camera.ai_enabled is True
     assert camera.restored_by_user_id == 8
     assert "camera_restored" in caplog.text
+
+
+@pytest.mark.parametrize("is_deleted", [False, True])
+def test_camera_update_locks_row_and_rejects_deleted_records(is_deleted) -> None:
+    camera = SimpleNamespace(id=255, name="Previous name", ai_enabled=False, is_deleted=is_deleted)
+    db = _FakeSession(camera)
+    patch = CameraUpdate(name="Updated name", ai_enabled=True)
+
+    if is_deleted:
+        with pytest.raises(HTTPException) as error:
+            update_camera(camera.id, patch, db=db, _u=None)
+        assert error.value.status_code == 404
+        assert camera.name == "Previous name"
+        assert camera.ai_enabled is False
+        assert not db.committed
+    else:
+        assert update_camera(camera.id, patch, db=db, _u=None) is camera
+        assert camera.name == "Updated name"
+        assert camera.ai_enabled is True
+        assert db.committed
+
+    assert db.row_locked
