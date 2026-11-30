@@ -1,5 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import Mock, call
+
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import create_engine
@@ -113,7 +115,7 @@ def test_generate_recall_batch_is_reproducible_and_queues_extraction(
         assert replacement["case_ids"] != [case.id]
 
 
-def test_double_reviewed_random_sample_matches_existing_alert():
+def test_double_reviewed_random_sample_matches_existing_alert(monkeypatch):
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
     with Session(engine) as db:
@@ -130,9 +132,16 @@ def test_double_reviewed_random_sample_matches_existing_alert():
             rationale="A person crosses the protected stockroom boundary.",
         )
 
-        first = review_recall_sample(case.id, body, db=db, user=users[0])
-        second = review_recall_sample(case.id, body, db=db, user=users[1])
+        case_id = case.id
+        load_case = Mock(wraps=db.get)
+        monkeypatch.setattr(db, "get", load_case)
+        first = review_recall_sample(case_id, body, db=db, user=users[0])
+        second = review_recall_sample(case_id, body, db=db, user=users[1])
 
+        assert load_case.call_args_list == [
+            call(AssuranceCase, case_id, populate_existing=True, with_for_update=True),
+            call(AssuranceCase, case_id, populate_existing=True, with_for_update=True),
+        ]
         assert first["result"] == "pending_independent_review"
         assert second["result"] == "recall_true_positive"
         assert case.status == "resolved"

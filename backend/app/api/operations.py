@@ -708,7 +708,9 @@ def review_recall_sample(
 ):
     if body.outcome == "target_event" and not body.event_label:
         raise HTTPException(422, "event_label is required for a target event")
-    case = db.get(AssuranceCase, case_id)
+    # Read the latest reviews with the row locked so concurrent submissions
+    # cannot overwrite one another or both make the same transition.
+    case = db.get(AssuranceCase, case_id, populate_existing=True, with_for_update=True)
     if not case or case.case_type != "recall_sample":
         raise HTTPException(404, "recall sample not found")
     if (case.evidence or {}).get("extraction_status") != "ready":
