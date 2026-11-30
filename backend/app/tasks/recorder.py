@@ -521,6 +521,34 @@ def _recording_coverage_ids(
     return active_ids, live_process_ids, dead_paths
 
 
+def _has_complete_mp4_media_box(output: Path, file_size: int) -> bool:
+    """Check early top-level MP4 headers for a complete, nonempty media box."""
+    offset = 0
+    with output.open("rb", buffering=0) as stream:
+        # Recorder output puts the first media box just after its startup headers.
+        for _ in range(32):
+            stream.seek(offset)
+            header = stream.read(8)
+            if len(header) < 8:
+                return False
+            box_size = int.from_bytes(header[:4], "big")
+            header_size = 8
+            if box_size == 1:
+                extended_size = stream.read(8)
+                if len(extended_size) < 8:
+                    return False
+                box_size = int.from_bytes(extended_size, "big")
+                header_size = 16
+            elif box_size == 0:
+                box_size = file_size - offset
+            if box_size < header_size or offset + box_size > file_size:
+                return False
+            if header[4:] == b"mdat" and box_size > header_size:
+                return True
+            offset += box_size
+    return False
+
+
 def _recording_output_has_data(path: str, *, now: float | None = None) -> bool:
     """Return whether the current recorder is writing fresh evidence."""
     if not path:
@@ -530,11 +558,12 @@ def _recording_output_has_data(path: str, *, now: float | None = None) -> bool:
         stat = output.stat()
         observed_at = time.time() if now is None else float(now)
         return (
-            output.is_file()
+            S_ISREG(stat.st_mode)
             and stat.st_size > 0
             and observed_at - stat.st_mtime <= _RECORDING_OUTPUT_MAX_STALE_SECONDS
+            and _has_complete_mp4_media_box(output, stat.st_size)
         )
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 

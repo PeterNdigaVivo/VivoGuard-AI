@@ -493,12 +493,32 @@ def test_recording_health_counts_only_expected_live_cameras(monkeypatch) -> None
     assert "camera_ids" not in result
 
 
+def _mp4_box(kind: bytes, payload: bytes = b"") -> bytes:
+    return (8 + len(payload)).to_bytes(4, "big") + kind + payload
+
+
+@pytest.mark.parametrize(("payload", "expected"), [
+    (b"", False),
+    (_mp4_box(b"mdat"), False),
+    (_mp4_box(b"mdat", b"sample")[:-1], False),
+    (_mp4_box(b"free", b"mdat appears only inside another box"), False),
+    (_mp4_box(b"moof") + _mp4_box(b"mdat", b"sample"), True),
+    (b"\x00\x00\x00\x01mdat" + (22).to_bytes(8, "big") + b"sample", True),
+    (b"\x00\x00\x00\x00mdat" + b"sample", True),
+])
+def test_recording_output_requires_a_complete_media_payload(tmp_path, payload, expected):
+    path = tmp_path / "source.mp4"
+    path.write_bytes(_mp4_box(b"ftyp") + _mp4_box(b"moov") + payload)
+
+    assert _recording_output_has_data(str(path)) is expected
+
+
 def test_recording_output_requires_non_empty_evidence(tmp_path) -> None:
     missing = tmp_path / "missing.mp4"
     empty = tmp_path / "empty.mp4"
     evidence = tmp_path / "evidence.mp4"
     empty.touch()
-    evidence.write_bytes(b"fragment")
+    evidence.write_bytes(_mp4_box(b"mdat", b"fragment"))
 
     assert not _recording_output_has_data("")
     assert not _recording_output_has_data(str(missing))
@@ -508,7 +528,7 @@ def test_recording_output_requires_non_empty_evidence(tmp_path) -> None:
 
 def test_recording_output_must_still_be_growing(tmp_path) -> None:
     evidence = tmp_path / "evidence.mp4"
-    evidence.write_bytes(b"fragment")
+    evidence.write_bytes(_mp4_box(b"mdat", b"fragment"))
     modified_at = evidence.stat().st_mtime
 
     assert _recording_output_has_data(
