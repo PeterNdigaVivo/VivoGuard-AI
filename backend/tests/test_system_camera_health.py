@@ -246,3 +246,33 @@ def test_worker_backend_evidence_is_empty_when_redis_read_fails():
     pipeline = {"last_run_ts": 995, "fresh_camera_ids": [1]}
 
     assert _inference_worker_backends(redis, pipeline, now=1000) == {}
+
+
+@pytest.mark.parametrize("frame_time", [1001, "NaN", float("inf"), True, 0])
+def test_invalid_frame_timestamp_cannot_mark_camera_online(frame_time):
+    assert _runtime_camera_status(
+        "online", {"last_frame_at": frame_time, "fps": 1}, now=1000.0,
+    ) == ("offline", None)
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"last_frame_at":1001,"last_health_at":"NaN","fps":"Infinity"}',
+    b'{"last_frame_at":"unreadable","last_health_at":true,"fps":"unknown"}',
+    b"broken-json",
+])
+def test_camera_stream_health_rejects_invalid_telemetry(monkeypatch, raw):
+    redis = Mock()
+    redis.get.side_effect = [raw, b"Infinity"]
+    monkeypatch.setattr("redis.from_url", lambda _: redis)
+    monkeypatch.setattr("app.api.system.time.time", lambda: 1000.0)
+    db = Mock()
+    db.get.return_value = SimpleNamespace(id=1, name="Camera", ai_enabled=True)
+
+    result = stream_health(1, db=db, _u=None)
+
+    assert result["is_streaming"] is False
+    assert result["inference_running"] is False
+    assert result["fps"] == 0
+    for field in ("last_frame_at", "last_health_at", "inference_last_heartbeat",
+                  "seconds_since_last_frame", "seconds_since_last_health_write"):
+        assert result[field] is None

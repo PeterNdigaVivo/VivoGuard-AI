@@ -1,6 +1,7 @@
 """System health endpoints — used by the System Health page (step 14)."""
 from __future__ import annotations
 import json
+import math
 import shutil
 import time
 from datetime import datetime, timedelta, timezone
@@ -26,20 +27,27 @@ WORKER_BACKEND_MAX_AGE_SECONDS = 180.0
 INFERENCE_BACKENDS = {"cpu", "cuda", "rocm", "mps", "intel"}
 
 
+def _finite_metric(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _current_timestamp(value: object, *, now: float) -> float | None:
+    timestamp = _finite_metric(value)
+    return timestamp if timestamp is not None and 0 < timestamp <= now else None
+
+
 def _pipeline_age_seconds(
     pipeline: dict | None, *, now: float, timestamp_field: str = "last_run_ts",
 ) -> float | None:
     """Return the age of a heartbeat with a usable timestamp."""
-    raw_timestamp = (pipeline or {}).get(timestamp_field)
-    if isinstance(raw_timestamp, bool):
-        return None
-    try:
-        timestamp = float(raw_timestamp)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not 0 < timestamp <= now:
-        return None
-    return now - timestamp
+    timestamp = _current_timestamp((pipeline or {}).get(timestamp_field), now=now)
+    return now - timestamp if timestamp is not None else None
 
 
 def _proof_of_life_state(pipeline: dict | None, *, now: float) -> str:
@@ -75,16 +83,8 @@ def _runtime_camera_status(configured_status: str, health: dict,
     source of truth for the System Health page; the configured state is still
     returned separately for operators who need it.
     """
-    try:
-        last_frame_at = float(health["last_frame_at"])
-    except (KeyError, TypeError, ValueError):
-        last_frame_at = None
-
-    age = max(0.0, now - last_frame_at) if last_frame_at is not None else None
-    try:
-        fps = float(health.get("fps") or 0)
-    except (TypeError, ValueError):
-        fps = 0.0
+    age = _pipeline_age_seconds(health, now=now, timestamp_field="last_frame_at")
+    fps = _finite_metric(health.get("fps")) or 0.0
 
     if age is not None and age < STREAM_FRESH_SECONDS and fps > 0:
         return "online", age
@@ -231,34 +231,23 @@ def stream_health(camera_id: int, db: Session = Depends(get_db),
       - vg:inference-hb:{id}  (worker's per-camera inference heartbeat)
       - Camera row metadata
     """
-    import json
-    import time as _t
-    import redis as _redis
-    from app.config import settings as _s
-    from app.models import Camera
+    import redis
 
     cam = db.get(Camera, camera_id)
     if not cam:
         raise HTTPException(404, "camera not found")
 
-    r = _redis.from_url(_s.redis_url)
-    raw_health = r.get(f"vg:health:{camera_id}")
-    health = json.loads(raw_health) if raw_health else None
+    r = redis.from_url(settings.redis_url)
+    health = _decode_inference_pipeline(r.get(f"vg:health:{camera_id}")) or {}
     hb_raw = r.get(f"vg:inference-hb:{camera_id}")
-    inference_hb = float(hb_raw) if hb_raw else None
 
-    now = _t.time()
-    # last_frame_at = REAL JPEG arrival time (push_frame writes this).
-    # last_health_at = any streamer status write (errors, retrying, etc).
-    # is_streaming requires a REAL frame within the last 10 seconds.
-    last_frame_at  = (health or {}).get("last_frame_at")
-    last_health_at = (health or {}).get("last_health_at")
-    fps            = (health or {}).get("fps") or 0
-    is_streaming = (
-        last_frame_at is not None
-        and (now - float(last_frame_at)) < 10
-        and fps > 0
-    )
+    now = time.time()
+    last_frame_at = _current_timestamp(health.get("last_frame_at"), now=now)
+    last_health_at = _current_timestamp(health.get("last_health_at"), now=now)
+    inference_hb = _current_timestamp(hb_raw, now=now)
+    fps = max(0.0, _finite_metric(health.get("fps")) or 0.0)
+    frame_age = now - last_frame_at if last_frame_at is not None else None
+    is_streaming = frame_age is not None and frame_age < STREAM_FRESH_SECONDS and fps > 0
 
     return {
         "camera_id": cam.id,
@@ -268,12 +257,12 @@ def stream_health(camera_id: int, db: Session = Depends(get_db),
         "fps": fps,
         "last_frame_at": last_frame_at,
         "last_health_at": last_health_at,
-        "seconds_since_last_frame": (now - float(last_frame_at)) if last_frame_at else None,
+        "seconds_since_last_frame": frame_age,
         "seconds_since_last_health_write":
-            (now - float(last_health_at)) if last_health_at else None,
-        "error": redact_stream_credentials((health or {}).get("error")) or None,
+            now - last_health_at if last_health_at is not None else None,
+        "error": redact_stream_credentials(health.get("error")) or None,
         "inference_last_heartbeat": inference_hb,
-        "inference_running": bool(inference_hb and (now - inference_hb) < 60),
+        "inference_running": inference_hb is not None and now - inference_hb < 60,
     }
 
 
@@ -329,8 +318,8 @@ def system_health(db: Session = Depends(get_db), _u=Depends(get_current_user)):
             "name":      c.name,
             "status":    runtime_status,
             "configured_status": c.status,
-            "fps":       h.get("fps"),
-            "last_frame_at": h.get("last_frame_at"),
+            "fps":       _finite_metric(h.get("fps")),
+            "last_frame_at": _current_timestamp(h.get("last_frame_at"), now=now),
             "seconds_since_last_frame": frame_age,
             "error":     error,
             "network_type": c.network_type,
