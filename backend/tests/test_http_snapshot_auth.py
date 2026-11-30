@@ -143,3 +143,41 @@ def test_snapshot_retries_are_spread_within_the_backoff_limit(monkeypatch, delay
     assert attempts == [100.0, 100.0 + delay + extra]
     assert sum(waits) == delay + extra
     assert all(0 < wait <= 5 for wait in waits)
+
+
+@pytest.mark.parametrize("outcome", ["frame", "timeout"])
+def test_stopped_snapshot_worker_discards_in_flight_result(outcome):
+    buffer = Mock()
+    worker = HttpSnapshotWorker(11, "https://camera.invalid/snapshot", buffer=buffer)
+
+    def endpoint(request):
+        worker.stop()
+        if outcome == "timeout":
+            raise httpx.ReadTimeout("synthetic timeout", request=request)
+        return httpx.Response(200, content=JPEG)
+
+    with httpx.Client(transport=httpx.MockTransport(endpoint)) as client:
+        worker._client = client
+        worker.run()
+        assert client.is_closed
+
+    buffer.push_frame.assert_not_called()
+    buffer.update_health.assert_called_once_with(11, fps=0, error="Starting HTTP snapshot poller…")
+
+
+def test_snapshot_worker_closes_client_when_polling_exits(monkeypatch):
+    buffer = Mock()
+    worker = HttpSnapshotWorker(11, "https://camera.invalid/snapshot", buffer=buffer)
+    client = Mock()
+    client.get.return_value = httpx.Response(200, content=JPEG)
+    monkeypatch.setattr("app.stream.http_snapshot_worker.httpx.Client", lambda **_kwargs: client)
+
+    def finish_after_poll(*_args):
+        worker._stop_event.set()
+
+    buffer.push_frame.side_effect = finish_after_poll
+    worker.run()
+
+    buffer.push_frame.assert_called_once_with(11, JPEG)
+    client.close.assert_called_once_with()
+    assert worker._client is None

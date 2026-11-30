@@ -61,6 +61,7 @@ class HttpSnapshotWorker(threading.Thread):
         # polls. The previous version constructed a fresh client every
         # GET, which at 5fps × 40 cameras is 200 socket setups/sec.
         # We use httpx HTTP/1.1 keep-alive by default.
+        self._client_lock = threading.Lock()
         self._client: httpx.Client | None = None
         # Auth instance is built once. Falls back to Basic on first
         # 401 and remembers the choice.
@@ -70,13 +71,15 @@ class HttpSnapshotWorker(threading.Thread):
 
     def stop(self) -> None:
         self._stop_event.set()
-        # Close the keep-alive client so we don't leak sockets when
-        # the StreamManager rebuilds workers during reconciliation.
-        c = self._client
-        self._client = None
-        if c is not None:
+        self._close_client()
+
+    def _close_client(self) -> None:
+        with self._client_lock:
+            client = self._client
+            self._client = None
+        if client is not None:
             try:
-                c.close()
+                client.close()
             except Exception:
                 pass
 
@@ -84,18 +87,23 @@ class HttpSnapshotWorker(threading.Thread):
         """One HTTP GET. Reuses the persistent client (keep-alive)
         and the previously-negotiated auth. Falls back from Digest to
         Basic on 401 once and sticks with whichever worked."""
-        if self._client is None:
-            # follow_redirects: HTTPS-redirecting NVR firmwares 302 the
-            # snapshot URL; the JPEG-magic check below stays the gate.
-            self._client = httpx.Client(timeout=10.0, verify=False,
-                                        follow_redirects=True)
+        with self._client_lock:
+            if self._stop_event.is_set():
+                raise RuntimeError("snapshot worker stopped")
+            if self._client is None:
+                # Some NVR firmware redirects the snapshot URL to HTTPS.
+                self._client = httpx.Client(timeout=10.0, verify=False,
+                                            follow_redirects=True)
+            client = self._client
+        if self._stop_event.is_set():
+            raise RuntimeError("snapshot worker stopped")
         auth = self._auth
-        r = self._client.get(self.snapshot_url, auth=auth)
+        r = client.get(self.snapshot_url, auth=auth)
         if r.status_code == 401 and self.username and isinstance(auth, httpx.DigestAuth):
             # Some old firmware uses Basic. Keep Digest available until a
             # Basic-auth request actually returns a usable snapshot.
             auth = (self.username, self.password)
-            r = self._client.get(self.snapshot_url, auth=auth)
+            r = client.get(self.snapshot_url, auth=auth)
         if r.status_code != 200:
             # Upstream response bodies can contain sensitive data and
             # this error is copied to logs and the camera health record.
@@ -106,6 +114,14 @@ class HttpSnapshotWorker(threading.Thread):
         return r.content
 
     def run(self) -> None:
+        try:
+            self._poll_snapshots()
+        finally:
+            self._close_client()
+
+    def _poll_snapshots(self) -> None:
+        if self._stop_event.is_set():
+            return
         log.info("camera %s: starting HTTP-snapshot worker (%dfps, %s)",
                  self.camera_id, self.fps, self._redacted_url())
         self.buffer.update_health(self.camera_id, fps=0,
@@ -116,6 +132,8 @@ class HttpSnapshotWorker(threading.Thread):
         while not self._stop_event.is_set():
             try:
                 jpeg = self._get_jpeg()
+                if self._stop_event.is_set():
+                    return
                 self.buffer.push_frame(self.camera_id, jpeg)
                 frames_in_window += 1
                 now = time.time()
@@ -126,6 +144,8 @@ class HttpSnapshotWorker(threading.Thread):
                     last_emit = now
                 self.backoff.succeed()
             except Exception as e:
+                if self._stop_event.is_set():
+                    return
                 if isinstance(e, httpx.TimeoutException):
                     msg = f"{type(e).__name__}: timed out"
                 else:
