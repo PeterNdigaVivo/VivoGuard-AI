@@ -109,12 +109,24 @@ class StreamManager:
         for cam_id, spec in desired_by_id.items():
             if self.has_running_worker(spec):
                 continue
-            if cam_id in self.workers:
-                self.workers[cam_id].stop()
-            w = self._spawn_worker(spec)
-            w.start()
-            self.workers[cam_id] = w
-            self.specs[cam_id]   = spec
+            try:
+                if cam_id in self.workers:
+                    self.workers[cam_id].stop()
+                    self.workers.pop(cam_id, None)
+                    self.specs.pop(cam_id, None)
+                worker = self._spawn_worker(spec)
+                worker.start()
+            except Exception as exc:
+                # Connector errors can carry private endpoint details.
+                error = f"Stream worker startup failed ({type(exc).__name__})"
+                log.warning("camera %s: %s", cam_id, error)
+                try:
+                    self.buffer.update_health(cam_id, fps=0, error=error)
+                except Exception:
+                    log.warning("camera %s: could not publish startup failure", cam_id)
+                continue
+            self.workers[cam_id] = worker
+            self.specs[cam_id] = spec
 
     def stop_all(self) -> None:
         for w in self.workers.values():
