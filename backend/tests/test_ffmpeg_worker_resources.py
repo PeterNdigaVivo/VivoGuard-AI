@@ -1,10 +1,14 @@
 import shlex
 import subprocess
 import sys
+import time
 from unittest.mock import Mock
+
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from app.stream.ffmpeg_worker import (
     FFmpegWorker,
+    _FFmpegAttempt,
     _build_cmd,
     _retry_url_after_failure,
     _spawn_ffmpeg,
@@ -201,3 +205,66 @@ def test_ffmpeg_drops_an_incomplete_stderr_line_before_reporting_it(monkeypatch,
 
     buffer.update_health.assert_called_with(1, fps=0, error="synthetic decoder error")
     assert "synthetic-partial-detail" not in caplog.text
+
+
+def test_ffmpeg_watchdog_uses_the_current_childs_frame_progress(monkeypatch) -> None:
+    buffer = Mock()
+    worker = FFmpegWorker(1, "rtsp://camera.invalid/stream", buffer=buffer)
+    worker.stall_seconds = 20
+    proc = Mock()
+    proc.poll.return_value = None
+    attempt = _FFmpegAttempt(started_at=100.0, last_frame_at=120.0)
+    clock = Mock(wraps=time)
+    clock.monotonic.side_effect = [135.0, 140.0]
+    monkeypatch.setattr("app.stream.ffmpeg_worker.time", clock)
+
+    def wait_for_check(_seconds):
+        proc.kill.assert_not_called()
+        return False
+
+    monkeypatch.setattr(attempt.finished, "wait", wait_for_check)
+
+    worker._hb_thread(proc, attempt)
+
+    proc.kill.assert_called_once_with()
+    assert clock.monotonic.call_count == 2
+    assert attempt.stalled
+    buffer.health.assert_not_called()
+    buffer.update_health.assert_not_called()
+
+
+def test_ffmpeg_restarts_a_stall_when_redis_health_is_unavailable(monkeypatch) -> None:
+    buffer = Mock()
+    buffer.health.side_effect = RedisConnectionError("synthetic Redis read outage")
+    worker = FFmpegWorker(1, "rtsp://camera.invalid/stream", buffer=buffer)
+    worker.stall_seconds = 10
+
+    def report_health(_camera_id, *, fps, error=None):
+        if error and error.startswith("Connecting to RTSP"):
+            raise RedisConnectionError("synthetic Redis write outage")
+        if error and error.startswith("Frame stream stalled"):
+            worker._stop_event.set()
+
+    buffer.update_health.side_effect = report_health
+    clock = Mock(wraps=time)
+    clock.monotonic.side_effect = [100.0, 105.0, 110.0]
+    monkeypatch.setattr("app.stream.ffmpeg_worker.time", clock)
+
+    with subprocess.Popen(
+        [sys.executable, "-B", "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+    ) as proc:
+        monkeypatch.setattr("app.stream.ffmpeg_worker._spawn_ffmpeg", lambda _: proc)
+        worker.start()
+        try:
+            worker.join(timeout=13)
+            assert not worker.is_alive()
+            assert proc.poll() is not None
+            buffer.health.assert_not_called()
+            buffer.update_health.assert_any_call(
+                1, fps=0, error="Connecting to RTSP… (5s, ffmpeg still negotiating)",
+            )
+            buffer.update_health.assert_any_call(1, fps=0, error="Frame stream stalled")
+        finally:
+            worker.stop()
+            worker.join(timeout=5)

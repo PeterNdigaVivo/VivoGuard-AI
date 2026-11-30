@@ -26,6 +26,9 @@ import subprocess
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass, field
+
+from redis.exceptions import RedisError
 
 from app.stream.frame_buffer import FrameBuffer
 from app.stream.reconnect import Backoff
@@ -117,6 +120,14 @@ def _stream_has_stalled(
     """
     reference = last_frame_at if last_frame_at >= started_at else started_at
     return now - reference >= max(5.0, float(stall_seconds))
+
+
+@dataclass
+class _FFmpegAttempt:
+    started_at: float
+    last_frame_at: float = 0.0
+    stalled: bool = False
+    finished: threading.Event = field(default_factory=threading.Event)
 
 
 class FFmpegWorker(threading.Thread):
@@ -212,42 +223,41 @@ class FFmpegWorker(threading.Thread):
         except (OSError, ValueError):
             pass
 
-    def _hb_thread(self, proc: subprocess.Popen, started_at: float) -> None:
-        """Heartbeat thread. While ffmpeg is alive AND no real frame has
-        landed since `started_at`, push a 'Connecting to RTSP…' status
-        every 5s. Stops when ffmpeg dies OR a frame arrives."""
-        while not self._stop_event.is_set() and proc.poll() is None:
-            time.sleep(5)
+    def _hb_thread(self, proc: subprocess.Popen, attempt: _FFmpegAttempt) -> None:
+        """Watch this child's frame progress and report RTSP negotiation."""
+        while not attempt.finished.wait(5):
             if self._stop_event.is_set() or proc.poll() is not None:
-                break
-            health = self.buffer.health(self.camera_id) or {}
-            # `last_frame_at` is bumped only by push_frame() — so any
-            # value > started_at means we got a real JPEG since this run.
-            last_frame_at = float(health.get("last_frame_at") or 0)
-            now = time.time()
+                return
+            last_frame_at = attempt.last_frame_at
+            now = time.monotonic()
             if _stream_has_stalled(
                 last_frame_at=last_frame_at,
-                started_at=started_at,
+                started_at=attempt.started_at,
                 now=now,
                 stall_seconds=self.stall_seconds,
             ):
-                self.buffer.update_health(
-                    self.camera_id, fps=0,
-                    error="Frame stream stalled; restarting ffmpeg…",
-                )
+                attempt.stalled = True
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    # The child may exit between poll() and kill().
+                    pass
                 log.warning(
                     "camera %s: no frame for %.1fs; restarting ffmpeg",
-                    self.camera_id, now - last_frame_at,
+                    self.camera_id, now - max(last_frame_at, attempt.started_at),
                 )
-                proc.kill()
                 return
-            if last_frame_at >= started_at:
+            if last_frame_at:
                 continue
-            elapsed = int(now - started_at)
-            self.buffer.update_health(
-                self.camera_id, fps=0,
-                error=f"Connecting to RTSP… ({elapsed}s, ffmpeg still negotiating)",
-            )
+            elapsed = int(now - attempt.started_at)
+            try:
+                self.buffer.update_health(
+                    self.camera_id, fps=0,
+                    error=f"Connecting to RTSP… ({elapsed}s, ffmpeg still negotiating)",
+                )
+            except RedisError:
+                # Health telemetry can fail while the child still needs watching.
+                log.debug("camera %s: could not publish RTSP negotiation status", self.camera_id)
 
     def run(self) -> None:
         last_emit = time.time()
@@ -268,7 +278,7 @@ class FFmpegWorker(threading.Thread):
                 threads=self.threads,
             )
             log.info("camera %s: starting ffmpeg", self.camera_id)
-            started_at = time.time()
+            attempt = _FFmpegAttempt(started_at=time.monotonic())
             frames_this_run = 0
             try:
                 proc = _spawn_ffmpeg(cmd)
@@ -283,7 +293,7 @@ class FFmpegWorker(threading.Thread):
             # Background heartbeat keeps the UI informed during long
             # RTSP handshakes.
             hb = threading.Thread(target=self._hb_thread,
-                                  args=(proc, started_at),
+                                  args=(proc, attempt),
                                   daemon=True, name=f"hb-{self.camera_id}")
             hb.start()
 
@@ -297,6 +307,7 @@ class FFmpegWorker(threading.Thread):
                 for jpeg in self._iter_jpegs(proc.stdout):
                     if self._stop_event.is_set():
                         break
+                    attempt.last_frame_at = time.monotonic()
                     self.buffer.push_frame(self.camera_id, jpeg)
                     frames_in_window += 1
                     frames_this_run += 1
@@ -308,6 +319,7 @@ class FFmpegWorker(threading.Thread):
                         last_emit = now
                     self.backoff.succeed()
             finally:
+                attempt.finished.set()
                 try:
                     if proc.poll() is None:
                         proc.kill()
@@ -341,7 +353,10 @@ class FFmpegWorker(threading.Thread):
                 # The tail can start mid-URL. Drop its first line before redaction.
                 stderr = stderr.partition(b"\n")[2]
             err = stderr.decode(errors="ignore")
-            err_msg = redact_stream_credentials(err).strip()[:200] or "stream ended"
+            err_msg = redact_stream_credentials(err).strip()
+            if attempt.stalled:
+                err_msg = f"Frame stream stalled: {err_msg}" if err_msg else "Frame stream stalled"
+            err_msg = err_msg[:200] or "stream ended"
             log.warning("camera %s: ffmpeg exited (err=%s) — retry in %ds",
                         self.camera_id, err_msg[:120], wait)
             self.buffer.update_health(self.camera_id, fps=0,
