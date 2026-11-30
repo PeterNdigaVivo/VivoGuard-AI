@@ -95,6 +95,43 @@ def test_started_camera_uses_saved_transport_and_tracks_full_runtime(
     )]
 
 
+def test_window_sources_use_each_ffmpeg_launch_time(monkeypatch, tmp_path):
+    first_launch = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    second_launch = first_launch + timedelta(seconds=5)
+    transaction_start = first_launch - timedelta(seconds=4)
+    cameras = [SimpleNamespace(id=7, store_id=3), SimpleNamespace(id=8, store_id=3)]
+    db = Mock()
+    redis = Mock()
+    clock = Mock(wraps=datetime)
+    clock.now.side_effect = [first_launch, second_launch]
+    spawn_times = []
+
+    def spawn(argv, **_kwargs):
+        spawn_times.append(clock.now.call_count)
+        output = Path(argv[-1])
+        output.write_bytes(b"synthetic source media")
+        os.utime(output, (second_launch.timestamp(), second_launch.timestamp()))
+        return SimpleNamespace(pid=320 + len(spawn_times))
+
+    monkeypatch.setattr(recorder, "datetime", clock)
+    monkeypatch.setattr(recorder, "_clips_root", lambda: tmp_path)
+    monkeypatch.setattr(recorder, "_key_cameras", lambda _db: cameras)
+    monkeypatch.setattr(recorder, "_substream_url", lambda _camera: "rtsp://camera.invalid/stream")
+    monkeypatch.setattr(recorder.subprocess, "Popen", spawn)
+    monkeypatch.setattr(recorder, "_start_exit_watcher", Mock())
+
+    assert recorder._start_window(db, redis, "window", 600) == 2
+
+    first, second = [call.args[0] for call in db.add.call_args_list]
+    assert (first.started_at, second.started_at) == (first_launch, second_launch)
+    assert spawn_times == [1, 2]
+    assert not recorder._recording_covers_event(first, transaction_start)
+    between_launches = first_launch + timedelta(seconds=2)
+    assert recorder._recording_covers_event(first, between_launches)
+    assert not recorder._recording_covers_event(second, between_launches)
+    db.commit.assert_called_once_with()
+
+
 @pytest.mark.parametrize("failure", [False, RuntimeError("private tracking error")])
 def test_unregistered_recorder_is_stopped_and_reaped(monkeypatch, tmp_path, caplog, failure):
     redis = Mock()

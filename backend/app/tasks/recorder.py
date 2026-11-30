@@ -267,6 +267,8 @@ def _start_camera(db, r, cam, window_id: str, seconds: int) -> bool:
         # for the window (or until -t / SIGTERM). If the camera refuses a
         # 2nd connection, ffmpeg exits quickly and the file stays tiny -
         # inference always keeps priority (we never touch the streamer).
+        # Each attempt has its own launch time, even within one database transaction.
+        started_at = datetime.now(timezone.utc)
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, start_new_session=True)
     except Exception as e:
@@ -299,7 +301,7 @@ def _start_camera(db, r, cam, window_id: str, seconds: int) -> bool:
     _start_exit_watcher(proc, cam.id, r)
     db.add(RecordingClip(camera_id=cam.id, store_id=cam.store_id,
                          window_id=window_id, file_path=str(out_path),
-                         status="recording"))
+                         started_at=started_at, status="recording"))
     return True
 
 
