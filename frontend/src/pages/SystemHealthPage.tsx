@@ -24,6 +24,7 @@ interface SystemHealth {
     cameras_recording: number
     cameras_missing: number
     recorders_missing_with_live_process?: number
+    fresh_snapshot_cameras_without_recording?: number
   } | null
   inference_pipeline: {
     cameras_total: number; cameras_fresh: number
@@ -190,6 +191,11 @@ export default function SystemHealthPage() {
               {(recording.recorders_missing_with_live_process ?? 0) > 0 && (
                 <div className="text-xs text-slate-500 dark:text-slate-400">
                   {recording.recorders_missing_with_live_process} with a live recorder and no fresh output
+                </div>
+              )}
+              {(recording.fresh_snapshot_cameras_without_recording ?? 0) > 0 && (
+                <div className="text-xs text-slate-500 dark:text-slate-400">
+                  Fresh frames with HTTP snapshot configuration · {recording.fresh_snapshot_cameras_without_recording}
                 </div>
               )}
             </div>

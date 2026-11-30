@@ -447,6 +447,7 @@ def test_recording_health_counts_only_expected_live_cameras(monkeypatch) -> None
         "cameras_frame_fresh": 2,
         "cameras_frame_stale": 1,
         "recorders_missing_with_fresh_frame": 2,
+        "fresh_snapshot_cameras_without_recording": 0,
         "recorders_active_without_fresh_frame": 1,
         "recorder_failure_reasons": {},
         "recorders_missing_without_failure_reason": 2,
@@ -512,6 +513,31 @@ def test_stalled_recorder_is_terminated_before_repair(monkeypatch) -> None:
     assert signals == [(707, signal.SIGTERM), (707, 9)]
     assert sleeps == [0.5, 0.1]
     assert redis.deleted == ["vg:recording:pid:7"]
+
+
+def test_recording_health_counts_only_fresh_snapshot_cameras_missing_recording(monkeypatch):
+    cameras = [
+        SimpleNamespace(id=1, transport="http_snapshot"),
+        SimpleNamespace(id=2, transport="http_snapshot"),
+        SimpleNamespace(id=3, transport="rtsp"),
+        SimpleNamespace(id=4, transport="http_snapshot"),
+    ]
+    redis = _RecorderHealthRedis()
+    monkeypatch.setattr(redis, "exists", lambda key: key in {
+        "vg:frame:1", "vg:frame:2", "vg:frame:3",
+    })
+    monkeypatch.setattr(recorder, "_key_cameras", lambda _db: cameras)
+    monkeypatch.setattr(recorder, "_pid_is_ffmpeg", lambda pid: pid == 101)
+    monkeypatch.setattr(recorder, "_recording_output_has_data", lambda _path: True)
+
+    snapshot = _recording_health_snapshot(object(), redis, "current", now=1_000.0)
+
+    assert snapshot["cameras_expected"] == 4
+    assert snapshot["cameras_recording"] == 1
+    assert snapshot["cameras_missing"] == 3
+    assert snapshot["recorders_missing_with_fresh_frame"] == 2
+    assert snapshot["fresh_snapshot_cameras_without_recording"] == 1
+    assert snapshot["status"] == "degraded"
 
 
 def test_recording_health_aggregates_safe_failure_reasons(monkeypatch) -> None:

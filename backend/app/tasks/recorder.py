@@ -568,10 +568,8 @@ def _stop_tracked_camera_recorder(r, camera_id: int) -> bool:
 def _recording_health_snapshot(db, r, window_id: str | None, *,
                                now: float | None = None) -> dict:
     """Return aggregate expected-camera coverage without exposing identities."""
-    expected_ids = (
-        {int(camera.id) for camera in _key_cameras(db)}
-        if window_id else set()
-    )
+    cameras = _key_cameras(db) if window_id else []
+    expected_ids = {int(camera.id) for camera in cameras}
     active_ids, live_process_ids, _ = (
         _recording_coverage_ids(r, window_id, expected_ids)
         if window_id else (set(), set(), set())
@@ -591,7 +589,12 @@ def _recording_health_snapshot(db, r, window_id: str | None, *,
     missing_ids = expected_ids - active_ids
     missing = len(missing_ids)
     frame_stale = len(expected_ids - frame_fresh_ids)
-    recorder_missing_with_fresh_frame = len(missing_ids & frame_fresh_ids)
+    missing_with_fresh_frames = missing_ids & frame_fresh_ids
+    fresh_snapshot_cameras_without_recording = sum(
+        int(camera.id) in missing_with_fresh_frames
+        and getattr(camera, "transport", None) == "http_snapshot"
+        for camera in cameras
+    )
     recorder_active_without_fresh_frame = len(active_ids - frame_fresh_ids)
     failure_reasons: dict[str, int] = {}
     missing_without_failure_reason = 0
@@ -614,9 +617,8 @@ def _recording_health_snapshot(db, r, window_id: str | None, *,
         "recorders_missing_with_live_process": len(missing_ids & live_process_ids),
         "cameras_frame_fresh": len(frame_fresh_ids),
         "cameras_frame_stale": frame_stale,
-        "recorders_missing_with_fresh_frame": (
-            recorder_missing_with_fresh_frame
-        ),
+        "recorders_missing_with_fresh_frame": len(missing_with_fresh_frames),
+        "fresh_snapshot_cameras_without_recording": fresh_snapshot_cameras_without_recording,
         "recorders_active_without_fresh_frame": (
             recorder_active_without_fresh_frame
         ),
