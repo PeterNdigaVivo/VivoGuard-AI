@@ -463,7 +463,7 @@ def test_recording_health_counts_only_expected_live_cameras(monkeypatch) -> None
         "app.tasks.recorder._key_cameras", lambda _db: expected_cameras,
     )
     monkeypatch.setattr(
-        "app.tasks.recorder._pid_is_ffmpeg", lambda pid: pid in {101, 102, 103, 199},
+        "app.tasks.recorder._pid_is_ffmpeg", lambda pid, *, output_path=None: pid in {101, 102, 103, 199},
     )
     monkeypatch.setattr(
         "app.tasks.recorder._recording_output_has_data",
@@ -528,13 +528,13 @@ def test_stalled_recorder_is_terminated_before_repair(monkeypatch) -> None:
 
         def get(self, key):
             assert key == "vg:recording:pid:7"
-            return json.dumps({"pid": 707})
+            return json.dumps({"pid": 707, "path": "/clips/source.mp4"})
 
         def delete(self, key):
             self.deleted.append(key)
 
     redis = _Redis()
-    monkeypatch.setattr("app.tasks.recorder._pid_is_ffmpeg", lambda pid: (pid, 9) not in signals)
+    monkeypatch.setattr("app.tasks.recorder._pid_is_ffmpeg", lambda pid, *, output_path=None: (pid, 9) not in signals)
     monkeypatch.setattr(
         "app.tasks.recorder.os.kill",
         lambda pid, sig: signals.append((pid, sig)),
@@ -564,7 +564,7 @@ def test_recording_health_counts_only_fresh_snapshot_cameras_missing_recording(m
         "vg:frame:1", "vg:frame:2", "vg:frame:3",
     })
     monkeypatch.setattr(recorder, "_key_cameras", lambda _db: cameras)
-    monkeypatch.setattr(recorder, "_pid_is_ffmpeg", lambda pid: pid == 101)
+    monkeypatch.setattr(recorder, "_pid_is_ffmpeg", lambda pid, *, output_path=None: pid == 101)
     monkeypatch.setattr(recorder, "_recording_output_has_data", lambda _path: True)
 
     snapshot = _recording_health_snapshot(object(), redis, "current", now=1_000.0)
@@ -585,7 +585,7 @@ def test_recording_health_aggregates_safe_failure_reasons(monkeypatch) -> None:
         "app.tasks.recorder._key_cameras", lambda _db: expected_cameras,
     )
     monkeypatch.setattr(
-        "app.tasks.recorder._pid_is_ffmpeg", lambda pid: pid == 101,
+        "app.tasks.recorder._pid_is_ffmpeg", lambda pid, *, output_path=None: pid == 101,
     )
     monkeypatch.setattr(
         "app.tasks.recorder._recording_output_has_data",
@@ -637,6 +637,43 @@ class _RepairRedis(_RecorderHealthRedis):
         self.values.pop(key, None)
 
 
+def test_stale_pid_cannot_credit_or_stop_another_source_recorder(monkeypatch, tmp_path):
+    stale = str(tmp_path / "retired.mp4")
+    current = str(tmp_path / "current.mp4")
+    argv = [b"ffmpeg", b"-c", b"copy", b"-movflags", b"+frag_keyframe+empty_moov",
+            os.fsencode(current), b""]
+    redis = _RepairRedis()
+    key = "vg:recording:pid:2"
+    redis.values[key] = json.dumps({"pid": 102, "window_id": "current", "path": stale})
+    monkeypatch.setattr("builtins.open", lambda _path, _mode: io.BytesIO(b"\0".join(argv)))
+    monkeypatch.setattr(recorder, "_recording_output_has_data", lambda _path: True)
+    kill = Mock()
+    monkeypatch.setattr(recorder.os, "kill", kill)
+
+    active, live, dead = recorder._recording_coverage_ids(redis, "current", {2})
+
+    assert active == live == set()
+    assert dead == {stale}
+    assert not recorder._any_recording_alive(redis)
+    assert _stop_tracked_camera_recorder(redis, 2)
+    kill.assert_not_called()
+    assert key not in redis.values
+
+
+def test_legacy_tracking_without_path_does_not_signal_unverified_recorder(monkeypatch):
+    argv = b"ffmpeg\0-c\0copy\0-movflags\0+frag_keyframe+empty_moov\0/source.mp4\0"
+    redis = _RepairRedis()
+    key = "vg:recording:pid:2"
+    redis.values[key] = json.dumps({"pid": 102, "window_id": "current"})
+    monkeypatch.setattr("builtins.open", lambda _path, _mode: io.BytesIO(argv))
+    kill = Mock(side_effect=ProcessLookupError)
+    monkeypatch.setattr(recorder.os, "kill", kill)
+
+    assert not _stop_tracked_camera_recorder(redis, 2)
+    kill.assert_not_called()
+    assert key in redis.values
+
+
 @pytest.mark.parametrize("has_media", [False, True])
 def test_repair_closes_only_dead_attempt_even_without_a_fresh_frame(
     monkeypatch, tmp_path, has_media,
@@ -664,7 +701,7 @@ def test_repair_closes_only_dead_attempt_even_without_a_fresh_frame(
             "pid": 102, "window_id": "current", "path": str(dead_path),
         })
         monkeypatch.setattr(recorder, "_key_cameras", lambda _db: [SimpleNamespace(id=2)])
-        monkeypatch.setattr(recorder, "_pid_is_ffmpeg", lambda pid: pid == 101)
+        monkeypatch.setattr(recorder, "_pid_is_ffmpeg", lambda pid, *, output_path=None: pid == 101)
         start = Mock()
         monkeypatch.setattr(recorder, "_start_camera", start)
 
@@ -703,7 +740,7 @@ def test_repairs_only_missing_live_recorders_with_retry_bound(monkeypatch) -> No
         "app.tasks.recorder._key_cameras", lambda _db: cameras,
     )
     monkeypatch.setattr(
-        "app.tasks.recorder._pid_is_ffmpeg", lambda pid: pid == 101,
+        "app.tasks.recorder._pid_is_ffmpeg", lambda pid, *, output_path=None: pid == 101,
     )
     monkeypatch.setattr(
         "app.tasks.recorder._recording_output_has_data",
@@ -742,7 +779,7 @@ def test_repair_keeps_tracking_when_source_remains_alive(monkeypatch, caplog, fa
     redis = _RepairRedis()
     camera = SimpleNamespace(id=2, store_id=1)
     monkeypatch.setattr(recorder, "_key_cameras", lambda _db: [camera])
-    monkeypatch.setattr(recorder, "_pid_is_ffmpeg", lambda pid: pid == 102)
+    monkeypatch.setattr(recorder, "_pid_is_ffmpeg", lambda pid, *, output_path=None: pid == 102)
     monkeypatch.setattr(recorder, "_recording_output_has_data", lambda _path: False)
     monkeypatch.setattr(recorder.time, "sleep", lambda _seconds: None)
     if not hasattr(signal, "SIGKILL"):
@@ -792,7 +829,7 @@ def test_repairs_proven_recorder_without_streamer_frame(
         "app.tasks.recorder._key_cameras", lambda _db: cameras,
     )
     monkeypatch.setattr(
-        "app.tasks.recorder._pid_is_ffmpeg", lambda pid: pid == 101,
+        "app.tasks.recorder._pid_is_ffmpeg", lambda pid, *, output_path=None: pid == 101,
     )
     monkeypatch.setattr(
         "app.tasks.recorder._recording_output_has_data",

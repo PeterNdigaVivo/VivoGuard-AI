@@ -418,19 +418,17 @@ def _clip_source_matches_event(db, ev, clip) -> bool:
     return any("entry_exit" in (types or []) for (types,) in source_zones)
 
 
-def _pid_is_ffmpeg(pid: int) -> bool:
-    """True if `pid` is alive AND is one of our source recorders. Guards
-    against acting on a PID that a stale Redis key names but which, after a
-    container restart, now belongs to an unrelated or clip-extractor process.
-    """
+def _pid_is_ffmpeg(pid: int, *, output_path: str | None = None) -> bool:
+    """Identify a source recorder and optionally verify its exact output file."""
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as fh:
-            cmdline = fh.read().split(b"\0")
+            cmdline = fh.read().rstrip(b"\0").split(b"\0")
         return bool(
             cmdline
             and Path(os.fsdecode(cmdline[0])).name == "ffmpeg"
             and b"+frag_keyframe+empty_moov" in cmdline
             and b"copy" in cmdline
+            and (output_path is None or cmdline[-1] == os.fsencode(output_path))
         )
     except Exception:
         return False
@@ -469,10 +467,12 @@ def _any_recording_alive(r) -> bool:
     """True if at least one tracked ffmpeg recorder is still running."""
     for key in r.scan_iter(match="vg:recording:pid:*", count=200):
         try:
-            pid = int(json.loads(r.get(key) or "{}").get("pid") or 0)
+            item = json.loads(r.get(key) or "{}")
+            pid = int(item.get("pid") or 0)
+            path = item.get("path") or None
         except Exception:
-            pid = 0
-        if pid and _pid_is_ffmpeg(pid):
+            continue
+        if pid and _pid_is_ffmpeg(pid, output_path=path):
             return True
     return False
 
@@ -494,7 +494,7 @@ def _recording_coverage_ids(
             path = str(item.get("path") or "")
             if pid <= 0:
                 continue
-            if _pid_is_ffmpeg(pid):
+            if _pid_is_ffmpeg(pid, output_path=path or None):
                 live_process_ids.add(camera_id)
                 if _recording_output_has_data(path):
                     active_ids.add(camera_id)
@@ -546,14 +546,19 @@ def _stop_tracked_camera_recorder(r, camera_id: int) -> bool:
     except Exception:
         return False
     try:
-        pid = int(json.loads(raw or "{}").get("pid") or 0)
+        item = json.loads(raw or "{}")
+        pid = int(item.get("pid") or 0)
+        path = item.get("path") or None
     except (AttributeError, TypeError, ValueError, OverflowError):
-        pid = 0
-    if pid and _pid_is_ffmpeg(pid):
+        pid, path = 0, None
+    if pid and _pid_is_ffmpeg(pid, output_path=path):
+        if path is None:
+            # Keep unverified legacy tracking until the source exits or rollover.
+            return False
         try:
             os.kill(pid, signal.SIGTERM)
             time.sleep(0.5)
-            if _pid_is_ffmpeg(pid):
+            if _pid_is_ffmpeg(pid, output_path=path):
                 os.kill(pid, signal.SIGKILL)
                 time.sleep(0.1)
         except ProcessLookupError:
@@ -561,7 +566,7 @@ def _stop_tracked_camera_recorder(r, camera_id: int) -> bool:
         except OSError:
             log.warning("recorder: could not stop stale ffmpeg cam=%s", camera_id)
             return False
-        if _pid_is_ffmpeg(pid):
+        if _pid_is_ffmpeg(pid, output_path=path):
             log.warning("recorder: stale ffmpeg still running cam=%s", camera_id)
             return False
     r.delete(key)
