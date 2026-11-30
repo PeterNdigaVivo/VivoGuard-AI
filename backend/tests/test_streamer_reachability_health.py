@@ -275,6 +275,65 @@ def test_preflight_preserves_existing_worker_only_for_unchanged_live_specs(
         worker.stop.assert_called_once()
 
 
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("transport", ["rtsp", "http_snapshot"])
+def test_invalid_endpoint_does_not_abort_other_camera_preflights(
+    monkeypatch, caplog, cached, transport,
+):
+    invalid_url = "rtsp://operator:synthetic-private@broken.invalid:bad-port/live"
+    bad = streamer_main.CameraSpec(
+        camera_id=1,
+        rtsp_url=invalid_url if transport == "rtsp" else "rtsp://broken.invalid:554/live",
+        transport=transport,
+        snapshot_url=invalid_url.replace("rtsp://", "http://") if transport == "http_snapshot" else "",
+    )
+    good = streamer_main.CameraSpec(2, "rtsp://camera.invalid:554/live")
+    health = _HealthBuffer()
+    attempts = []
+    cache = {1: (1000.0, True, ("broken.invalid", 554))} if cached else {}
+    monkeypatch.setattr(streamer_main, "_health_buffer", health)
+    monkeypatch.setattr(streamer_main, "_reachable_cache", cache)
+    monkeypatch.setattr(streamer_main.time, "time", lambda: 1001.0)
+
+    async def check(host, port, _timeout):
+        attempts.append((host, port))
+        return True
+
+    monkeypatch.setattr(streamer_main, "_tcp_open", check)
+
+    assert streamer_main._filter_reachable([bad, good]) == [good]
+    assert attempts == [("camera.invalid", 554)]
+    assert cache[1] == (1001.0, False, None)
+    assert len(health.updates) == 1
+    error = health.updates[0]["error"]
+    assert health.updates[0]["camera_id"] == 1
+    assert "invalid stream endpoint" in error
+    assert "synthetic-private" not in error
+    assert "synthetic-private" not in caplog.text
+
+    fixed = streamer_main.CameraSpec(1, "rtsp://fixed.invalid:554/live")
+    assert streamer_main._filter_reachable([fixed, good]) == [good, fixed]
+    assert attempts == [("camera.invalid", 554), ("fixed.invalid", 554)]
+
+
+def test_invalid_endpoint_is_not_admitted_by_batch_probe_fallback(monkeypatch):
+    bad = streamer_main.CameraSpec(1, "rtsp://broken.invalid:70000/live")
+    good = streamer_main.CameraSpec(2, "rtsp://camera.invalid:554/live")
+    monkeypatch.setattr(streamer_main, "_health_buffer", _HealthBuffer())
+    monkeypatch.setattr(streamer_main, "_reachable_cache", {})
+
+    probed = []
+
+    async def broken_probe(specs):
+        probed.extend(specs)
+        raise RuntimeError("synthetic probe infrastructure failure")
+
+    monkeypatch.setattr(streamer_main, "_async_check_all", broken_probe)
+
+    assert streamer_main._filter_reachable([bad, good]) == [good]
+    assert probed == [good]
+
+
 def test_tcp_preflight_checks_each_unique_endpoint_once(monkeypatch):
     spec = streamer_main.CameraSpec
     cameras = [

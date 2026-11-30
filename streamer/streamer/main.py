@@ -426,14 +426,18 @@ def _spec_probe_endpoint(spec: CameraSpec) -> tuple[str, int] | None:
     available; otherwise we fall back to the rtsp_url's netloc.
     """
     from urllib.parse import urlsplit
-    if spec.transport == "http_snapshot" and spec.snapshot_url:
-        u = urlsplit(spec.snapshot_url)
-        if u.hostname and u.port:
-            return (u.hostname, u.port)
-    if spec.rtsp_url:
-        u = urlsplit(spec.rtsp_url)
-        if u.hostname and u.port:
-            return (u.hostname, u.port)
+    try:
+        if spec.transport == "http_snapshot" and spec.snapshot_url:
+            u = urlsplit(spec.snapshot_url)
+            if u.hostname and u.port:
+                return (u.hostname, u.port)
+        if spec.rtsp_url:
+            u = urlsplit(spec.rtsp_url)
+            if u.hostname and u.port:
+                return (u.hostname, u.port)
+    except ValueError:
+        # An invalid URL or port belongs to this camera's preflight only.
+        return None
     return None
 
 
@@ -486,17 +490,18 @@ def _report_tcp_preflight_failure(spec: CameraSpec) -> None:
     reporting is best-effort and must never interfere with reconciliation.
     """
     endpoint = _spec_probe_endpoint(spec)
-    target = f"{endpoint[0]}:{endpoint[1]}" if endpoint else "stream endpoint"
+    issue = (f"{endpoint[0]}:{endpoint[1]} unreachable" if endpoint
+             else "invalid stream endpoint")
     try:
         _health_buffer.update_health(
             spec.camera_id,
             fps=0,
-            error=(f"TCP preflight failed: {target} unreachable; "
+            error=(f"TCP preflight failed: {issue}; "
                    f"retrying in {RETRY_UNREACHABLE_SECONDS}s"),
         )
     except Exception as exc:  # noqa: BLE001 - telemetry must not block streams
         log.warning("camera %s: could not publish TCP preflight health: %s",
-                    spec.camera_id, exc)
+                    spec.camera_id, type(exc).__name__)
 
 
 def _filter_reachable(
@@ -514,18 +519,22 @@ def _filter_reachable(
         if manager is not None and manager.has_running_worker(spec):
             reachable.append(spec)
             continue
+        endpoint = _spec_probe_endpoint(spec)
         entry = _reachable_cache.get(spec.camera_id)
         if entry is not None:
             checked_at, was_reachable, cached_endpoint = entry
-            endpoint = _spec_probe_endpoint(spec)
             if (
                 cached_endpoint == endpoint
                 and (now - checked_at) < _reachability_cache_ttl(was_reachable)
             ):
-                if was_reachable:
+                if was_reachable and endpoint is not None:
                     reachable.append(spec)
                 # Unreachable + within retry window → skip silently.
                 continue
+        if endpoint is None:
+            _reachable_cache[spec.camera_id] = (now, False, None)
+            _report_tcp_preflight_failure(spec)
+            continue
         need_check.append(spec)
 
     if not need_check:
@@ -538,7 +547,8 @@ def _filter_reachable(
     try:
         results = asyncio.run(_async_check_all(need_check))
     except Exception as e:
-        log.warning("TCP health check failed (%s) — treating all as reachable", e)
+        log.warning("TCP health check failed (%s) — treating valid endpoints as reachable",
+                    type(e).__name__)
         results = {s.camera_id: True for s in need_check}
     elapsed = time.monotonic() - t0
     log.info("health check: probed %d cameras in %.2fs", len(need_check), elapsed)
