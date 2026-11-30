@@ -27,12 +27,14 @@ interface SystemHealth {
     fresh_snapshot_cameras_without_recording?: number
   } | null
   inference_pipeline: {
-    cameras_total: number; cameras_fresh: number
+    cameras_total: number; cameras_fresh: number | null
     cameras_actively_inferencing: number | null
     cameras_waiting_for_worker: number | null
     inference_queue_depth: number | null
     estimated_full_rotation_seconds: number | null
-    cameras_without_frames: number
+    cameras_without_frames: number | null
+    critical_cameras_without_frames?: number | null
+    standard_cameras_without_frames?: number | null
     critical_cameras_total: number
     critical_cameras_overdue: number | null
     critical_max_gap_seconds: number | null
@@ -113,7 +115,8 @@ export default function SystemHealthPage() {
     return `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`
   }
   const inferenceDegraded = data.inference_pipeline != null && (
-    data.inference_pipeline.cameras_without_frames > 0 ||
+    data.inference_pipeline.cameras_fresh === null ||
+    (data.inference_pipeline.cameras_without_frames ?? 0) > 0 ||
     (data.inference_pipeline.cameras_waiting_for_worker ?? 0) > 0 ||
     (data.inference_pipeline.critical_cameras_overdue ?? 0) > 0 ||
     (data.inference_pipeline.standard_cameras_overdue ?? 0) > 0
@@ -223,7 +226,7 @@ export default function SystemHealthPage() {
         ) : (
           <div className="grid grid-cols-2 md:grid-cols-5 gap-4 text-sm">
             <div><div className="text-xs text-slate-500">AI cameras</div><div className="text-xl font-semibold">{data.inference_pipeline.cameras_total}</div></div>
-            <div><div className="text-xs text-slate-500">Fresh feeds</div><div className="text-xl font-semibold">{data.inference_pipeline.cameras_fresh}</div></div>
+            <div><div className="text-xs text-slate-500">Fresh feeds</div><div className="text-xl font-semibold">{data.inference_pipeline.cameras_fresh ?? 'Unavailable'}</div></div>
             <div><div className="text-xs text-slate-500">Active tasks</div><div className="text-xl font-semibold">{data.inference_pipeline.cameras_actively_inferencing ?? '—'}</div></div>
             <div><div className="text-xs text-slate-500">Waiting / queue</div><div className="text-xl font-semibold">{data.inference_pipeline.cameras_waiting_for_worker ?? '—'} / {data.inference_pipeline.inference_queue_depth ?? '—'}</div></div>
             <div><div className="text-xs text-slate-500">Estimated full rotation</div><div className="text-xl font-semibold">{data.inference_pipeline.estimated_full_rotation_seconds == null ? '—' : `${Math.ceil(data.inference_pipeline.estimated_full_rotation_seconds / 60)} min`}</div></div>
@@ -244,7 +247,12 @@ export default function SystemHealthPage() {
               <div className="mt-1 text-lg font-semibold">
                 {duration(data.inference_pipeline.critical_max_gap_seconds)} / {duration(data.inference_pipeline.critical_gap_sla_seconds)} SLA
               </div>
-              <div className="text-xs text-slate-400">Oldest last completed analysis across {data.inference_pipeline.critical_cameras_total} critical cameras.</div>
+              <div className="text-xs text-slate-400">Oldest completed analysis among {data.inference_pipeline.critical_cameras_total} critical cameras assessed for the SLA.</div>
+              {data.inference_pipeline.critical_cameras_without_frames != null && (
+                <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Critical cameras without fresh frames · {data.inference_pipeline.critical_cameras_without_frames}
+                </div>
+              )}
             </div>
             <div>
               <div className="flex items-center justify-between">
@@ -256,7 +264,12 @@ export default function SystemHealthPage() {
               <div className="mt-1 text-lg font-semibold">
                 {duration(data.inference_pipeline.standard_max_gap_seconds)} / {duration(data.inference_pipeline.standard_gap_sla_seconds)} SLA
               </div>
-              <div className="text-xs text-slate-400">Oldest last completed analysis across {data.inference_pipeline.standard_cameras_total} standard cameras.</div>
+              <div className="text-xs text-slate-400">Oldest completed analysis among {data.inference_pipeline.standard_cameras_total} standard cameras assessed for the SLA.</div>
+              {data.inference_pipeline.standard_cameras_without_frames != null && (
+                <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Standard cameras without fresh frames · {data.inference_pipeline.standard_cameras_without_frames}
+                </div>
+              )}
             </div>
           </div>
         )}

@@ -284,10 +284,10 @@ def test_freshness_gate_only_schedules_cameras_with_live_frames():
     assert r.pipe.camera_ids == [1, 2, 7, 9]
 
 
-def test_freshness_gate_fails_open_when_redis_check_fails():
+def test_freshness_check_returns_unknown_when_redis_check_fails():
     r = FakeFreshnessRedis(set(), fail=True)
 
-    assert inference._camera_ids_with_fresh_frames(r, [3, 4]) == {3, 4}
+    assert inference._camera_ids_with_fresh_frames(r, [3, 4]) is None
 
 
 def test_reservation_health_distinguishes_active_from_waiting_tasks():
@@ -407,6 +407,56 @@ def test_supervisor_excludes_deleted_ai_enabled_cameras(monkeypatch):
     assert [call.kwargs["args"] for call in publish.call_args_list] == [[1]]
     assert write_health.call_args.kwargs["cameras_total"] == 1
     assert write_health.call_args.kwargs["fresh_camera_ids"] == [1]
+
+
+@pytest.mark.parametrize(("observed", "scheduled", "missing"), [
+    ({1, 3, 4}, [1, 3, 4], (1, 0)),
+    (set(), [], (2, 2)),
+    (None, [1, 2, 3, 4], None),
+])
+def test_supervisor_reports_missing_feed_counts_by_priority(
+    monkeypatch, observed, scheduled, missing,
+):
+    critical_config = SimpleNamespace(
+        enabled=True, detection_type=sorted(inference.CRITICAL_DETECTION_TYPES)[0],
+    )
+    cameras = [
+        SimpleNamespace(id=camera_id, detection_configs=configs, zones=[])
+        for camera_id, configs in (
+            (1, [critical_config]), (2, [critical_config]), (3, []), (4, []),
+        )
+    ]
+    session = MagicMock()
+    query = session.__enter__.return_value.query.return_value
+    query.options.return_value.filter.return_value.all.return_value = cameras
+    redis = FakeRedis()
+    publish = MagicMock()
+    monkeypatch.setattr("app.database.SessionLocal", lambda: session)
+    monkeypatch.setattr(inference, "_redis", lambda: redis)
+    monkeypatch.setattr(inference, "_camera_ids_with_fresh_frames", lambda *_: observed)
+    monkeypatch.setattr(inference, "_sweep_stale_locks", lambda *_: 0)
+    monkeypatch.setattr(inference, "_last_run_timestamps", lambda *_: {})
+    monkeypatch.setattr(inference, "_reservation_health", lambda *_: {})
+    monkeypatch.setattr(inference, "_critical_gap_health", lambda _r, ids: {
+        "critical_cameras_total": len(ids),
+    })
+    monkeypatch.setattr(inference, "_standard_gap_health", lambda _r, ids: {
+        "standard_cameras_total": len(ids),
+    })
+    monkeypatch.setattr(inference.run_camera_inference, "apply_async", publish)
+
+    inference.supervise_all.run()
+
+    health = json.loads(redis.get(inference.HEALTH_KEY))
+    assert [call.kwargs["args"][0] for call in publish.call_args_list] == scheduled
+    actual = (health["critical_cameras_without_frames"], health["standard_cameras_without_frames"])
+    assert actual == (missing if missing is not None else (None, None))
+    assert health["cameras_fresh"] == (len(observed) if observed is not None else None)
+    assert health["fresh_camera_ids"] == sorted(observed or set())
+    assert health["cameras_without_frames"] == (sum(missing) if missing is not None else None)
+    if observed is not None:
+        assert health["critical_cameras_total"] == len(observed & {1, 2})
+        assert health["standard_cameras_total"] == len(observed & {3, 4})
 
 
 @pytest.mark.parametrize("publish_state", ["claimed", "finished", "failed", "claimed_then_failed"])

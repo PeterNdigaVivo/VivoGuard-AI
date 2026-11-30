@@ -177,17 +177,16 @@ def _inference_queue_names(shard_count: int | None = None) -> list[str]:
 
 def _camera_ids_with_fresh_frames(
     r: redis.Redis, camera_ids: list[int],
-) -> set[int]:
-    """Return cameras whose raw-frame key currently exists.
+) -> set[int] | None:
+    """Return cameras with raw frames, or None when freshness is unknown.
 
     A camera without ``vg:frame:{id}`` has no pixels to analyse. Scheduling
     its two-minute task only occupies a scarce CPU worker while it polls an
     empty buffer, delaying every live camera behind it. The streamer gives
     raw-frame keys a 30-second TTL, so this is also a precise freshness gate.
 
-    Redis inspection fails open: if the batch check itself fails, return all
-    IDs. A cache fault must degrade efficiency, never silently suspend the
-    inference fleet.
+    The supervisor schedules all eligible cameras when the observation fails.
+    Coverage telemetry records the observation as unavailable.
     """
     if not camera_ids:
         return set()
@@ -206,7 +205,7 @@ def _camera_ids_with_fresh_frames(
             "supervise_all: frame-freshness check failed; scheduling all "
             "AI-enabled cameras: %s", exc,
         )
-        return set(camera_ids)
+        return None
 
 
 def _camera_is_latency_critical(camera) -> bool:
@@ -664,7 +663,7 @@ def _reservation_health(r: redis.Redis, camera_ids: list[int]) -> dict:
 
 
 def _write_health(r: redis.Redis, *,
-                  cameras_total: int, cameras_fresh: int,
+                  cameras_total: int, cameras_fresh: int | None,
                   cameras_enqueued: int,
                   cameras_already_running: int, stale_cleared: int,
                   fresh_camera_ids: list[int] | None = None,
@@ -678,7 +677,9 @@ def _write_health(r: redis.Redis, *,
             "cameras_total":           cameras_total,
             "cameras_fresh":           cameras_fresh,
             "fresh_camera_ids":        sorted(fresh_camera_ids or []),
-            "cameras_without_frames":  max(0, cameras_total - cameras_fresh),
+            "cameras_without_frames": (
+                max(0, cameras_total - cameras_fresh) if cameras_fresh is not None else None
+            ),
             "cameras_enqueued":        cameras_enqueued,
             "cameras_already_running": cameras_already_running,
             "stale_locks_cleared":     stale_cleared,
@@ -723,14 +724,14 @@ def supervise_all() -> None:
             .all()
         )
     fresh_ids = _camera_ids_with_fresh_frames(r, [int(cam.id) for cam in cams])
-    schedulable = [cam for cam in cams if int(cam.id) in fresh_ids]
-    critical_ids = [
-        int(cam.id) for cam in schedulable if _camera_is_latency_critical(cam)
+    schedulable = cams if fresh_ids is None else [
+        cam for cam in cams if int(cam.id) in fresh_ids
     ]
-    standard_ids = [
-        int(cam.id) for cam in schedulable
-        if not _camera_is_latency_critical(cam)
-    ]
+    configured_critical_ids = {
+        int(cam.id) for cam in cams if _camera_is_latency_critical(cam)
+    }
+    critical_ids = [int(cam.id) for cam in schedulable if int(cam.id) in configured_critical_ids]
+    standard_ids = [int(cam.id) for cam in schedulable if int(cam.id) not in configured_critical_ids]
     # Fairness needs history for both lanes. Reading every timestamp is one
     # pipelined Redis round trip and prevents ordinary cameras with higher
     # database IDs from starving indefinitely on a saturated CPU worker.
@@ -786,28 +787,38 @@ def supervise_all() -> None:
                     log.warning("supervise_all: pending cleanup failed cam=%s", cam.id)
         else:
             skipped.append(cam.id)
-    log.info("inference.supervise_all: total=%d, fresh=%d, enqueued=%s, "
+    fresh_count = len(fresh_ids) if fresh_ids is not None else None
+    log.info("inference.supervise_all: total=%d, fresh=%s, enqueued=%s, "
              "already_running=%s, critical_cooldown=%s, "
              "stale_locks_cleared=%d, critical_reservations_repaired=%d, "
              "standard_reservations_repaired=%d",
-             len(cams), len(schedulable), enqueued, skipped, cooling_down,
+             len(cams), fresh_count, enqueued, skipped, cooling_down,
              stale_cleared, critical_reservations_repaired, standard_reservations_repaired)
     reservation_health = _reservation_health(
         r, [int(cam.id) for cam in schedulable],
     )
     reservation_health.update(_critical_gap_health(r, critical_ids))
     reservation_health.update(_standard_gap_health(r, standard_ids))
+    if fresh_ids is None:
+        critical_without_frames = standard_without_frames = None
+    else:
+        critical_without_frames = len(configured_critical_ids - fresh_ids)
+        standard_without_frames = len(cams) - len(schedulable) - critical_without_frames
+    reservation_health.update(
+        critical_cameras_without_frames=critical_without_frames,
+        standard_cameras_without_frames=standard_without_frames,
+    )
     reservation_health["standard_reservations_repaired"] = standard_reservations_repaired
     reservation_health["critical_reservations_repaired"] = (
         critical_reservations_repaired
     )
     _write_health(r,
                   cameras_total=len(cams),
-                  cameras_fresh=len(schedulable),
+                  cameras_fresh=fresh_count,
                   cameras_enqueued=len(enqueued),
                   cameras_already_running=len(skipped),
                   stale_cleared=stale_cleared,
-                  fresh_camera_ids=[int(cam.id) for cam in schedulable],
+                  fresh_camera_ids=list(fresh_ids or set()),
                   reservation_health=reservation_health)
 
 
