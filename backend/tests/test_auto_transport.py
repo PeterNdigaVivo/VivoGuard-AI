@@ -1,3 +1,7 @@
+from unittest.mock import AsyncMock, Mock
+from urllib.parse import urlsplit
+
+from app.connectors import rtsp
 from app.stream import auto_transport
 
 
@@ -54,3 +58,41 @@ def test_explicit_snapshot_transport_is_not_renegotiated(monkeypatch) -> None:
         _camera(transport="http_snapshot"), "secret",
     ) is None
     assert not called
+
+
+def test_tunnel_probe_skips_closed_ports_and_keeps_candidate_order(monkeypatch):
+    tcp = Mock(side_effect=lambda _host, port: port in {7000, 8080})
+    probe = AsyncMock(side_effect=[(False, "synthetic media failure"), (True, None)])
+    monkeypatch.setattr(auto_transport, "_tcp_reachable", tcp)
+    monkeypatch.setattr(rtsp, "probe_rtsp", probe)
+
+    outcome = auto_transport.probe_rtsp_tunnel(
+        brand="dahua", host="camera.invalid", username="", password="",
+        ports=(554, 7000, 8080, 8554),
+    )
+
+    assert [call.args[1] for call in tcp.call_args_list] == [554, 7000, 8080]
+    assert [urlsplit(call.args[0]).port for call in probe.await_args_list] == [7000, 8080]
+    assert all(call.kwargs["rtsp_transport"] == "http" for call in probe.await_args_list)
+    assert outcome["working_port"] == 8080
+    assert [attempt["port"] for attempt in outcome["attempts"]] == [554, 7000, 8080]
+    assert [attempt["ok"] for attempt in outcome["attempts"]] == [False, False, True]
+    assert outcome["attempts"][0]["reason"] == "TCP unreachable"
+
+
+def test_tunnel_probe_does_not_spawn_ffprobe_when_all_ports_are_closed(monkeypatch):
+    tcp = Mock(return_value=False)
+    probe = AsyncMock(return_value=(False, "synthetic failure"))
+    monkeypatch.setattr(auto_transport, "_tcp_reachable", tcp)
+    monkeypatch.setattr(rtsp, "probe_rtsp", probe)
+
+    outcome = auto_transport.probe_rtsp_tunnel(
+        brand="dahua", host="camera.invalid", username="", password="", ports=(80, 7000),
+    )
+
+    assert tcp.call_count == 2
+    probe.assert_not_awaited()
+    assert outcome["working_port"] is None
+    assert [attempt["reason"] for attempt in outcome["attempts"]] == [
+        "TCP unreachable", "TCP unreachable",
+    ]

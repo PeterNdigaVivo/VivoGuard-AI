@@ -341,11 +341,10 @@ def probe_rtsp_tunnel(
     """Probe a host for RTSP that responds on alternate ports via the
     HTTP-tunneled RTSP transport (FFmpeg `-rtsp_transport http`).
 
-    For each candidate port, builds a per-vendor RTSP URL pointing at
-    that port and asks ffprobe to open it with HTTP transport. The
-    first port that successfully negotiates wins. Tunnel-mode RTSP
-    delivers full video (unlike HTTP snapshot polling), so this is
-    the preferred fallback when 554 is blocked.
+    For each candidate, check that its TCP port accepts connections
+    before asking ffprobe to confirm RTSP over HTTP. The first port
+    that passes both checks wins. Tunnel-mode RTSP delivers full video
+    and is the preferred fallback when port 554 is blocked.
 
     Returns:
       {
@@ -372,8 +371,11 @@ def probe_rtsp_tunnel(
                 username=username, password=password,
                 channel=channel or 1, subtype=1,
             )
-            ok, err = await probe_rtsp(url, timeout=8.0, rtsp_transport="http")
-            reason = "ok" if ok else (err or "unknown")
+            if await asyncio.to_thread(_tcp_reachable, host, p):
+                ok, err = await probe_rtsp(url, timeout=8.0, rtsp_transport="http")
+                reason = "ok" if ok else (err or "unknown")
+            else:
+                ok, reason = False, "TCP unreachable"
             attempts.append({"port": p, "url": url, "ok": ok, "reason": reason})
             if ok:
                 working_port = p
