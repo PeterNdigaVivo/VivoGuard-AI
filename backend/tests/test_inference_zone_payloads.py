@@ -30,8 +30,18 @@ def test_zone_list_rejects_invalid_or_non_list_payloads(caplog):
     assert "zone 8 has invalid polygon_coords_json payload" in caplog.text
 
 
+def test_load_camera_state_rejects_deleted_camera_with_ai_enabled():
+    db = MagicMock()
+    db.get.return_value = SimpleNamespace(is_deleted=True, ai_enabled=True, ai_model_id=None)
+
+    camera, zones, config, _ = _load_camera_state(db, camera_id=3)
+
+    assert (camera, zones, config) == (None, [], {})
+    db.query.assert_not_called()
+
+
 def test_load_camera_state_normalizes_legacy_zone_payloads():
-    camera = SimpleNamespace(ai_enabled=True, ai_model_id=None)
+    camera = SimpleNamespace(ai_enabled=True, is_deleted=False, ai_model_id=None)
     zone = SimpleNamespace(
         id=11,
         name="legacy rectangle",

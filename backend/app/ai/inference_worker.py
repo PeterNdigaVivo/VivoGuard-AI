@@ -64,7 +64,7 @@ def _zone_list(value, *, zone_id: int | None, field: str) -> list:
 
 def _load_camera_state(db: Session, camera_id: int) -> tuple[Camera | None, list[dict], dict, str]:
     cam = db.get(Camera, camera_id)
-    if not cam or not cam.ai_enabled:
+    if not cam or cam.is_deleted or not cam.ai_enabled:
         return None, [], {}, settings.default_model
 
     zones: list[dict] = []

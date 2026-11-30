@@ -719,7 +719,7 @@ def supervise_all() -> None:
                 selectinload(Camera.detection_configs),
                 selectinload(Camera.zones),
             )
-            .filter(Camera.ai_enabled == True)  # noqa: E712
+            .filter(Camera.ai_enabled.is_(True), Camera.is_deleted.is_(False))
             .all()
         )
     fresh_ids = _camera_ids_with_fresh_frames(r, [int(cam.id) for cam in cams])

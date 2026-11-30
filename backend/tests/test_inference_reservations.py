@@ -4,7 +4,11 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
+from app.database import Base
+from app.models import Camera
 from app.tasks import inference
 
 
@@ -367,6 +371,42 @@ def test_critical_requeue_budget_preserves_non_preemptive_sla_headroom():
     assert inference._critical_gap_budget_seconds() < (
         inference.CRITICAL_GAP_SLA_SECONDS
     )
+
+
+def test_supervisor_excludes_deleted_ai_enabled_cameras(monkeypatch):
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)
+    monkeypatch.setattr("app.database.SessionLocal", session)
+    with session() as db:
+        db.add_all([
+            Camera(id=camera_id, name="Test camera", brand="generic",
+                   connection_type="lan_rtsp", host="127.0.0.1",
+                   ai_enabled=enabled, is_deleted=deleted)
+            for camera_id, enabled, deleted in (
+                (1, True, False), (2, True, True), (3, False, False),
+            )
+        ])
+        db.commit()
+
+    redis = FakeRedis()
+    monkeypatch.setattr(inference, "_redis", lambda: redis)
+    monkeypatch.setattr(inference, "_sweep_stale_locks", lambda _redis: 0)
+    monkeypatch.setattr(inference, "_camera_ids_with_fresh_frames", lambda _redis, ids: set(ids))
+    monkeypatch.setattr(inference, "_last_run_timestamps", lambda *_args: {})
+    monkeypatch.setattr(inference, "_reservation_health", lambda *_args: {})
+    monkeypatch.setattr(inference, "_critical_gap_health", lambda *_args: {})
+    monkeypatch.setattr(inference, "_standard_gap_health", lambda *_args: {})
+    write_health = MagicMock()
+    publish = MagicMock()
+    monkeypatch.setattr(inference, "_write_health", write_health)
+    monkeypatch.setattr(inference.run_camera_inference, "apply_async", publish)
+
+    inference.supervise_all.run()
+
+    assert [call.kwargs["args"] for call in publish.call_args_list] == [[1]]
+    assert write_health.call_args.kwargs["cameras_total"] == 1
+    assert write_health.call_args.kwargs["fresh_camera_ids"] == [1]
 
 
 @pytest.mark.parametrize("publish_state", ["claimed", "finished", "failed", "claimed_then_failed"])
