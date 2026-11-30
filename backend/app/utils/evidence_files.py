@@ -1,4 +1,6 @@
 """Shared checks for local evidence files."""
+import math
+import subprocess
 from pathlib import Path
 from stat import S_ISREG
 
@@ -54,3 +56,20 @@ def alert_snapshot_file(
             or (parts[0] in {"alert_snaps", "after_hours_snaps"} and parts[1].isdigit())
         )
     return resolved if matches and evidence_file_available(str(resolved)) else None
+
+
+def encoded_video_duration_seconds(path: Path) -> float | None:
+    """Measure the output video stream independently of any audio track."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+    )
+    if result.returncode:
+        return None
+    try:
+        duration = float(result.stdout.strip())
+    except ValueError:
+        return None
+    return duration if math.isfinite(duration) and duration > 0 else None

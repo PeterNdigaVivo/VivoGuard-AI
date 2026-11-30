@@ -149,8 +149,12 @@ def test_double_reviewed_random_sample_matches_existing_alert(monkeypatch):
         assert db.query(AssuranceCase).filter_by(case_type="missed_event").count() == 0
 
 
+@pytest.mark.parametrize(
+    "reported_duration", [b"30.0", b"12.0", b"NaN", b""],
+    ids=["full_video", "short_video", "invalid_duration", "no_video"],
+)
 def test_recall_extraction_writes_only_to_bounded_review_directory(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, reported_duration,
 ):
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
@@ -180,6 +184,9 @@ def test_recall_extraction_writes_only_to_bounded_review_directory(
     encodes = []
 
     def fake_run(command, **_kwargs):
+        if command[0] == "ffprobe":
+            assert command[command.index("-select_streams") + 1] == "v:0"
+            return SimpleNamespace(returncode=0, stdout=reported_duration)
         encodes.append(command)
         output = command[-1]
         from pathlib import Path
@@ -191,11 +198,18 @@ def test_recall_extraction_writes_only_to_bounded_review_directory(
                         lambda: Session(engine))
     extract_recall_sample.run(case_id)
 
+    published = recordings / "recall_samples" / f"{case_id}.mp4"
     with Session(engine) as db:
         case = db.get(AssuranceCase, case_id)
+        if reported_duration != b"30.0":
+            assert case.evidence["extraction_status"] == "failed"
+            assert case.status == "evidence_unavailable"
+            assert db.query(GovernanceAuditLog).filter_by(action="recall_sample.extracted").count() == 0
+            assert not published.exists()
+            assert not published.with_suffix(".tmp.mp4").exists()
+            return
         assert case.evidence["extraction_status"] == "ready"
         assert case.status == "pending_primary_review"
-    published = recordings / "recall_samples" / f"{case_id}.mp4"
     assert published.read_bytes() == b"bounded-sample"
 
     extract_recall_sample.run(case_id)

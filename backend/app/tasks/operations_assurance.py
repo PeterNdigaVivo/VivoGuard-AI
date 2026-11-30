@@ -14,6 +14,7 @@ from app.operations.assurance import (
 )
 from app.tasks.celery_app import celery_app
 from app.config import settings
+from app.utils.evidence_files import encoded_video_duration_seconds
 
 log = logging.getLogger(__name__)
 
@@ -106,10 +107,11 @@ def extract_recall_sample(case_id: int):
             return
         out_root.mkdir(parents=True, exist_ok=True)
         temp = out.with_suffix(".tmp.mp4")
+        duration_seconds = int(evidence["duration_seconds"])
         cmd = [
             "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
             "-ss", str(int(evidence["offset_seconds"])), "-i", str(source),
-            "-t", str(int(evidence["duration_seconds"])),
+            "-t", str(duration_seconds),
             "-c:v", "libx264", "-preset", "veryfast", "-an",
             "-movflags", "+faststart", str(temp),
         ]
@@ -120,6 +122,10 @@ def extract_recall_sample(case_id: int):
             )
             if completed.returncode != 0 or not temp.is_file() or temp.stat().st_size == 0:
                 raise RuntimeError(f"ffmpeg exited {completed.returncode}")
+            video_duration = encoded_video_duration_seconds(temp)
+            # Allow one second for frame rounding at the end of the clip.
+            if video_duration is None or video_duration + 1 < duration_seconds:
+                raise RuntimeError("encoded video did not cover the requested sample window")
             os.replace(temp, out)
             evidence["extraction_status"] = "ready"
             evidence["clip_bytes"] = out.stat().st_size

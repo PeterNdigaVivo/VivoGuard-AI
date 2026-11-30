@@ -32,7 +32,6 @@ import errno
 import hashlib
 import json
 import logging
-import math
 import os
 import shutil
 import signal
@@ -50,6 +49,7 @@ from sqlalchemy import or_
 
 from app.config import settings
 from app.tasks.celery_app import celery_app
+from app.utils.evidence_files import encoded_video_duration_seconds
 from app.utils.network import normalize_rtsp_transport
 
 log = logging.getLogger(__name__)
@@ -924,23 +924,6 @@ def tick() -> None:
 # ── Alert clip extraction ─────────────────────────────────────────────────
 
 
-def _encoded_video_duration(path: Path) -> float | None:
-    """Measure the output video stream independently of any audio track."""
-    result = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=duration",
-         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
-    )
-    if result.returncode:
-        return None
-    try:
-        duration = float(result.stdout.strip())
-    except ValueError:
-        return None
-    return duration if math.isfinite(duration) and duration > 0 else None
-
-
 def _extract_one(db, alert, ev, clip, ev_ts) -> bool:
     """Cut + re-encode ONE alert clip from `clip` and stamp
     extra.alert_clip_path. Shared by the fast-path join pass and the
@@ -997,7 +980,7 @@ def _extract_one(db, alert, ev, clip, ev_ts) -> bool:
             if not frame_count.isdigit() or int(frame_count) == 0:
                 log.warning("recorder: clip encode produced no verified video frames alert=%s", alert.id)
                 return False
-            video_duration = _encoded_video_duration(staged)
+            video_duration = encoded_video_duration_seconds(staged)
             if video_duration is None or video_duration <= event_position:
                 return False
             # An open fragmented recording may need another write before the
