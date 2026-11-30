@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
-import shlex
 from pathlib import Path
 import tempfile
 
@@ -17,16 +16,30 @@ from app.utils.stream_secrets import redact_stream_credentials
 log = logging.getLogger(__name__)
 
 
-async def _run(cmd: str, timeout: float = 15.0) -> tuple[int, str, str]:
-    proc = await asyncio.create_subprocess_shell(
-        cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
+async def _run(argv: list[str], timeout: float = 15.0) -> tuple[int, str, str]:
     try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        return proc.returncode or 0, out.decode(errors="ignore"), err.decode(errors="ignore")
-    except asyncio.TimeoutError:
-        proc.kill()
+        proc = await asyncio.create_subprocess_exec(
+            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        return 127, "", "media executable not found"
+    except OSError:
+        return 126, "", "media executable could not start"
+
+    # Keep draining pipes during interruption so the media child can be reaped.
+    communication = asyncio.create_task(proc.communicate())
+    try:
+        out, err = await asyncio.wait_for(asyncio.shield(communication), timeout)
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await communication
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         return 124, "", "timeout"
+    return proc.returncode or 0, out.decode(errors="ignore"), err.decode(errors="ignore")
 
 
 async def probe_rtsp(url: str, timeout: float = 12.0,
@@ -42,11 +55,11 @@ async def probe_rtsp(url: str, timeout: float = 12.0,
     """
     if rtsp_transport not in ("tcp", "http", "udp"):
         rtsp_transport = "tcp"
-    cmd = (
-        f"ffprobe -hide_banner -loglevel error -rtsp_transport {rtsp_transport} "
-        f"-timeout 5000000 -i {shlex.quote(url)}"
-    )
-    code, _, err = await _run(cmd, timeout=timeout)
+    argv = [
+        "ffprobe", "-hide_banner", "-loglevel", "error", "-rtsp_transport", rtsp_transport,
+        "-timeout", "5000000", "-i", url,
+    ]
+    code, _, err = await _run(argv, timeout=timeout)
     if code == 0:
         return True, None
     safe_url = redact_stream_credentials(url)
@@ -69,12 +82,11 @@ async def grab_thumbnail(url: str, timeout: float = 15.0,
         rtsp_transport = "tcp"
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "thumb.jpg"
-        cmd = (
-            f"ffmpeg -hide_banner -loglevel error -rtsp_transport {rtsp_transport} "
-            f"-timeout 5000000 -y -i {shlex.quote(url)} -frames:v 1 -q:v 5 "
-            f"{shlex.quote(str(out))}"
-        )
-        code, _, err = await _run(cmd, timeout=timeout)
+        argv = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-rtsp_transport", rtsp_transport,
+            "-timeout", "5000000", "-y", "-i", url, "-frames:v", "1", "-q:v", "5", str(out),
+        ]
+        code, _, err = await _run(argv, timeout=timeout)
         if code != 0 or not out.exists():
             safe_err = redact_stream_credentials(err).strip()[:300]
             log.info("grab_thumbnail failed (code=%s, transport=%s): %s",
@@ -91,12 +103,11 @@ async def grab_thumbnail_verbose(url: str, timeout: float = 15.0,
         rtsp_transport = "tcp"
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "thumb.jpg"
-        cmd = (
-            f"ffmpeg -hide_banner -loglevel info -rtsp_transport {rtsp_transport} "
-            f"-timeout 5000000 -y -i {shlex.quote(url)} -frames:v 1 -q:v 5 "
-            f"{shlex.quote(str(out))}"
-        )
-        code, _, err = await _run(cmd, timeout=timeout)
+        argv = [
+            "ffmpeg", "-hide_banner", "-loglevel", "info", "-rtsp_transport", rtsp_transport,
+            "-timeout", "5000000", "-y", "-i", url, "-frames:v", "1", "-q:v", "5", str(out),
+        ]
+        code, _, err = await _run(argv, timeout=timeout)
         b64 = None
         if code == 0 and out.exists():
             b64 = base64.b64encode(out.read_bytes()).decode()
