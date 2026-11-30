@@ -80,6 +80,7 @@ def test_proof_of_life_distinguishes_active_degraded_and_offline() -> None:
         "last_run_ts": 990,
         "cameras_total": 10,
         "cameras_fresh": 10,
+        "cameras_actively_inferencing": 2,
         "cameras_waiting_for_worker": 0,
         "critical_cameras_overdue": 0,
         "standard_cameras_overdue": 0,
@@ -103,12 +104,29 @@ def test_proof_of_life_degrades_without_sla_measurement(metric: str) -> None:
         "last_run_ts": 990,
         "cameras_total": 10,
         "cameras_fresh": 10,
+        "cameras_actively_inferencing": 2,
         "cameras_waiting_for_worker": 0,
         "critical_cameras_overdue": 0,
         "standard_cameras_overdue": 0,
     }
     assert _proof_of_life_state({**pipeline, metric: None}, now=1000) == "degraded"
     del pipeline[metric]
+    assert _proof_of_life_state(pipeline, now=1000) == "degraded"
+
+
+@pytest.mark.parametrize("active", [0, None, "unavailable"])
+def test_proof_of_life_degrades_without_active_inference(active) -> None:
+    pipeline = {
+        "last_run_ts": 990,
+        "cameras_total": 10,
+        "cameras_fresh": 10,
+        "cameras_actively_inferencing": active,
+        "cameras_waiting_for_worker": 0,
+        "critical_cameras_overdue": 0,
+        "standard_cameras_overdue": 0,
+    }
+    assert _proof_of_life_state(pipeline, now=1000) == "degraded"
+    del pipeline["cameras_actively_inferencing"]
     assert _proof_of_life_state(pipeline, now=1000) == "degraded"
 
 

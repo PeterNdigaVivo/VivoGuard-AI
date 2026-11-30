@@ -57,12 +57,15 @@ def _proof_of_life_state(pipeline: dict | None, *, now: float) -> str:
         return "offline"
     total = int(pipeline.get("cameras_total") or 0)
     fresh = int(pipeline.get("cameras_fresh") or 0)
+    active = _finite_metric(pipeline.get("cameras_actively_inferencing"))
     waiting = int(pipeline.get("cameras_waiting_for_worker") or 0)
     critical_overdue = pipeline.get("critical_cameras_overdue")
     standard_overdue = pipeline.get("standard_cameras_overdue")
     if (
         total == 0
         or fresh < total
+        or active is None
+        or active < 1
         or waiting > 0
         or critical_overdue is None
         or standard_overdue is None
