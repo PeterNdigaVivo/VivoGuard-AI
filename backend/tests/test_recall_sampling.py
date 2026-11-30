@@ -11,7 +11,7 @@ from app.api.operations import (
 )
 from app.database import Base
 from app.models import (
-    Alert, AssuranceCase, Camera, DetectionEvent, RecordingClip, Store, User,
+    Alert, AssuranceCase, Camera, DetectionEvent, GovernanceAuditLog, RecordingClip, Store, User,
 )
 from app.services.alert_quality import quality_scorecards
 from app.tasks.operations_assurance import extract_recall_sample
@@ -168,7 +168,10 @@ def test_recall_extraction_writes_only_to_bounded_review_directory(
         )
         db.add(case); db.commit(); case_id = case.id
 
+    encodes = []
+
     def fake_run(command, **_kwargs):
+        encodes.append(command)
         output = command[-1]
         from pathlib import Path
         Path(output).write_bytes(b"bounded-sample")
@@ -183,7 +186,26 @@ def test_recall_extraction_writes_only_to_bounded_review_directory(
         case = db.get(AssuranceCase, case_id)
         assert case.evidence["extraction_status"] == "ready"
         assert case.status == "pending_primary_review"
-    assert (recordings / "recall_samples" / f"{case_id}.mp4").read_bytes() == b"bounded-sample"
+    published = recordings / "recall_samples" / f"{case_id}.mp4"
+    assert published.read_bytes() == b"bounded-sample"
+
+    extract_recall_sample.run(case_id)
+    with Session(engine) as db:
+        case = db.get(AssuranceCase, case_id)
+        assert case.status == "pending_primary_review"
+        case.status = "resolved"
+        case.label_json = {"reviews": [{"outcome": "no_target_event"}]}
+        db.commit()
+
+    extract_recall_sample.run(case_id)
+    with Session(engine) as db:
+        case = db.get(AssuranceCase, case_id)
+        assert case.status == "resolved"
+        assert case.label_json == {"reviews": [{"outcome": "no_target_event"}]}
+        assert case.evidence["extraction_status"] == "ready"
+        assert db.query(GovernanceAuditLog).filter_by(action="recall_sample.extracted").count() == 1
+    assert len(encodes) == 1
+    assert published.read_bytes() == b"bounded-sample"
 
 
 def test_verified_random_sample_creates_missed_event_without_training():

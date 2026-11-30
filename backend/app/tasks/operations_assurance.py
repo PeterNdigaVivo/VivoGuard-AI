@@ -83,10 +83,14 @@ def extract_recall_sample(case_id: int):
     """Extract one bounded blind-review clip from a retained recording."""
     from app.models import RecordingClip
     with SessionLocal() as db:
-        case = db.get(AssuranceCase, case_id)
-        if not case or case.case_type != "recall_sample":
+        # Redeliveries must see the first extraction's committed state before
+        # they can write to the same output path.
+        case = db.get(AssuranceCase, case_id, with_for_update=True)
+        if not case or case.case_type != "recall_sample" or case.status != "pending_evidence":
             return
         evidence = dict(case.evidence or {})
+        if evidence.get("extraction_status") != "queued":
+            return
         clip = db.get(RecordingClip, evidence.get("recording_clip_id"))
         recordings_root = Path(settings.recordings_dir).resolve()
         source = Path(clip.file_path).resolve() if clip and clip.file_path else None
