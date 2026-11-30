@@ -17,7 +17,7 @@ At each transition the PREVIOUS window is finalised. A separate hourly task
 deletes source windows after the configured retention period. Recording is
 substream, stream-copy (no re-encode), fragmented-mp4 so an in-progress file
 stays seekable for alert-clip extraction:
-    ffmpeg -rtsp_transport <saved_mode> -i <sub_url> -t <secs> -c copy \
+    ffmpeg -rtsp_transport <saved_mode> -timeout <usec> -i <sub_url> -t <secs> -c copy \
            -movflags +frag_keyframe+empty_moov -n out.mp4
 
 Scheduling uses an interval TICK + EAT-clock gate (NOT crontab): the beat
@@ -87,6 +87,8 @@ _RECORDER_FAILURE_REASONS = {
 _TRACKING_TTL_GRACE_SECONDS = 10 * 60
 _REPAIR_SETTLE_SECONDS = 5
 _RECORDING_OUTPUT_MAX_STALE_SECONDS = 180
+# Bound stalled socket reads even when there is no fresh frame to trigger repair.
+_RECORDER_RTSP_IO_TIMEOUT_US = 30_000_000
 
 
 def _tracking_ttl(seconds: int) -> int:
@@ -253,7 +255,8 @@ def _start_camera(db, r, cam, window_id: str, seconds: int) -> bool:
     transport = normalize_rtsp_transport(getattr(cam, "rtsp_transport", None))
     cmd = [
         "ffmpeg", "-nostdin", "-loglevel", "error",
-        "-rtsp_transport", transport, "-i", url,
+        "-rtsp_transport", transport,
+        "-timeout", str(_RECORDER_RTSP_IO_TIMEOUT_US), "-i", url,
         "-t", str(seconds), "-c", "copy",
         "-movflags", "+frag_keyframe+empty_moov",
         "-n", str(out_path),

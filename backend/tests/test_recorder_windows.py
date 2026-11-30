@@ -82,6 +82,7 @@ def test_started_camera_uses_saved_transport_and_tracks_full_runtime(
     assert _start_camera(_Db(), _Redis(), camera, "window", seconds)
     args = spawn.call_args.args[0]
     assert args[args.index("-rtsp_transport") + 1] == expected_flag
+    assert args[args.index("-i") - 2 : args.index("-i")] == ["-timeout", "30000000"]
     assert args[-2] == "-n"
     output = Path(args[-1])
     assert output.parent == tmp_path / "window" / "3"
