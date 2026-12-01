@@ -1,3 +1,5 @@
+from hashlib import sha256
+
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -119,6 +121,62 @@ def test_clip_sync_preserves_fingerprint_at_existing_path(tmp_path, replacement)
         assert sync_evidence_manifest(db, alert, event) is True
         assert manifest.clip_available is True
         assert manifest.clip_sha256 == expected
+
+
+@pytest.mark.parametrize("lifecycle", ["create", "sync", "backfill"])
+def test_manifest_preserves_original_recorder_digest(tmp_path, lifecycle):
+    with _session() as db:
+        store, alert, event = _alert(db)
+        clip = tmp_path / "recorded.mp4"
+        original = b"original recorder clip"
+        expected = sha256(original).hexdigest()
+        clip.write_bytes(b"replacement clip")
+
+        if lifecycle != "create":
+            record_alert_foundations(db, alert, event, store_id=store.id)
+        event.extra = {
+            **event.extra,
+            "alert_clip_path": str(clip),
+            "alert_clip_sha256": expected,
+        }
+
+        if lifecycle == "create":
+            record_alert_foundations(db, alert, event, store_id=store.id)
+        elif lifecycle == "sync":
+            assert sync_evidence_manifest(db, alert, event) is True
+        else:
+            legacy = db.query(EvidenceManifest).one()
+            legacy.clip_path = str(clip)
+            legacy.clip_available = True
+            assert backfill_evidence_hashes(db)["clips_unavailable"] == 1
+
+        manifest = db.query(EvidenceManifest).one()
+        assert manifest.clip_sha256 == expected
+        assert manifest.clip_available is False
+
+        clip.write_bytes(original)
+        assert sync_evidence_manifest(db, alert, event) is True
+        assert manifest.clip_available is True
+        assert manifest.clip_sha256 == expected
+
+
+def test_manifest_uses_recorder_digest_only_for_its_clip(tmp_path):
+    with _session() as db:
+        store, alert, event = _alert(db)
+        primary = tmp_path / "primary.mp4"
+        primary.write_bytes(b"primary evidence")
+        event.clip_path = str(primary)
+        event.extra = {
+            **event.extra,
+            "alert_clip_path": str(tmp_path / "alternate.mp4"),
+            "alert_clip_sha256": sha256(b"alternate evidence").hexdigest(),
+        }
+
+        record_alert_foundations(db, alert, event, store_id=store.id)
+
+        manifest = db.query(EvidenceManifest).one()
+        assert manifest.clip_available is True
+        assert manifest.clip_sha256 == sha256(b"primary evidence").hexdigest()
 
 
 def test_manifest_marks_missing_clip_path_unavailable():

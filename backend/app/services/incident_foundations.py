@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -45,6 +46,23 @@ def _sha256_file(path: str | None) -> str | None:
     except OSError:
         return None
     return digest.hexdigest()
+
+
+def _clip_fingerprint(
+    event: DetectionEvent | None, path: str | None, *, previous: str | None = None,
+) -> tuple[str | None, bool]:
+    """Verify the file against the recorder digest and any prior fingerprint."""
+    extra = (event.extra or {}) if event is not None else {}
+    recorded = extra.get("alert_clip_sha256") if path and path == extra.get("alert_clip_path") else None
+    if recorded is not None:
+        if not isinstance(recorded, str) or re.fullmatch(r"[0-9a-fA-F]{64}", recorded) is None:
+            return previous, False
+        recorded = recorded.lower()
+
+    observed = _sha256_file(path)
+    fingerprint = previous or recorded or observed
+    available = observed is not None and observed == fingerprint and recorded in (None, observed)
+    return fingerprint, available
 
 
 def event_idempotency_key(event_id: int) -> str:
@@ -161,14 +179,14 @@ def record_alert_foundations(
         db, event, store_id=store_id,
     )
     snapshot_sha256 = _sha256_file(event.thumbnail_path)
-    clip_sha256 = _sha256_file(clip_path)
+    clip_sha256, clip_available = _clip_fingerprint(event, clip_path)
     db.add(EvidenceManifest(
         alert_id=alert.id,
         snapshot_path=event.thumbnail_path,
         clip_path=clip_path,
         filmstrip_paths_json=alert.snapshot_paths,
         clip_eligible=eligible,
-        clip_available=clip_sha256 is not None,
+        clip_available=clip_available,
         ineligible_reason=ineligible_reason,
         snapshot_sha256=snapshot_sha256,
         clip_sha256=clip_sha256,
@@ -278,16 +296,14 @@ def sync_evidence_manifest(db: Session, alert: Alert, event: DetectionEvent) -> 
     if row is None:
         return False
     clip_path = event.clip_path or (event.extra or {}).get("alert_clip_path")
-    observed_digest = _sha256_file(clip_path)
-    # A refresh can verify an existing clip, but must not silently bless
-    # different bytes at a path that already has a recorded fingerprint.
-    if row.clip_path != clip_path or row.clip_sha256 is None:
-        row.clip_sha256 = observed_digest
+    previous = row.clip_sha256 if row.clip_path == clip_path else None
+    row.clip_sha256, row.clip_available = _clip_fingerprint(
+        event, clip_path, previous=previous,
+    )
     row.snapshot_path = event.thumbnail_path
     row.clip_path = clip_path
     row.filmstrip_paths_json = alert.snapshot_paths
     row.snapshot_sha256 = _sha256_file(event.thumbnail_path)
-    row.clip_available = observed_digest is not None and observed_digest == row.clip_sha256
     if row.clip_available:
         row.clip_eligible = True
         row.ineligible_reason = None
@@ -303,12 +319,14 @@ def sync_evidence_manifest(db: Session, alert: Alert, event: DetectionEvent) -> 
 def backfill_evidence_hashes(db: Session, *, limit: int = 100) -> dict[str, int]:
     """Verify a bounded batch of legacy manifests that claimed clip access.
 
-    Old rows predate digest population. Missing or empty files are marked
-    unavailable, and readable non-empty files receive a digest. The
+    Rows with missing, empty, or mismatched files are marked unavailable.
+    Recorder digests take precedence over newly observed bytes. The
     `clip_available` filter prevents repeated attempts on unavailable files.
     The caller owns the transaction.
     """
-    rows = (db.query(EvidenceManifest)
+    rows = (db.query(EvidenceManifest, DetectionEvent)
+              .outerjoin(Alert, Alert.id == EvidenceManifest.alert_id)
+              .outerjoin(DetectionEvent, DetectionEvent.id == Alert.event_id)
               .filter(EvidenceManifest.clip_available.is_(True),
                       EvidenceManifest.clip_sha256.is_(None))
               .order_by(EvidenceManifest.id)
@@ -317,14 +335,12 @@ def backfill_evidence_hashes(db: Session, *, limit: int = 100) -> dict[str, int]
     hashed = 0
     unavailable = 0
     snapshots_hashed = 0
-    for row in rows:
-        digest = _sha256_file(row.clip_path)
-        if digest is None:
-            row.clip_available = False
-            unavailable += 1
-        else:
-            row.clip_sha256 = digest
+    for row, event in rows:
+        row.clip_sha256, row.clip_available = _clip_fingerprint(event, row.clip_path)
+        if row.clip_available:
             hashed += 1
+        else:
+            unavailable += 1
         if row.snapshot_sha256 is None:
             snapshot_digest = _sha256_file(row.snapshot_path)
             if snapshot_digest is not None:
