@@ -20,7 +20,6 @@ Tradeoffs vs RTSP:
 """
 from __future__ import annotations
 import logging
-import random
 import threading
 import time
 from math import ceil
@@ -153,10 +152,7 @@ class HttpSnapshotWorker(threading.Thread):
                 log.warning("camera %s HTTP snapshot failed: %s", self.camera_id, msg)
                 self.buffer.update_health(self.camera_id, fps=0,
                                           error=f"HTTP snapshot: {msg}")
-                wait = min(self.backoff.fail(), self.backoff.maximum)
-                # Channels on the same NVR can time out together. Spread retries
-                # without exceeding the configured backoff ceiling.
-                wait += random.uniform(0, min(2.0, self.backoff.maximum - wait))
+                wait = self.backoff.fail()
                 deadline = time.monotonic() + wait
                 while not self._stop_event.is_set():
                     remaining = deadline - time.monotonic()

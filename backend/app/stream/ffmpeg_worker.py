@@ -27,6 +27,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from math import ceil
 
 from redis.exceptions import RedisError
 
@@ -357,7 +358,7 @@ class FFmpegWorker(threading.Thread):
             if attempt.stalled:
                 err_msg = f"Frame stream stalled: {err_msg}" if err_msg else "Frame stream stalled"
             err_msg = err_msg[:200] or "stream ended"
-            log.warning("camera %s: ffmpeg exited (err=%s) — retry in %ds",
+            log.warning("camera %s: ffmpeg exited (err=%s) — retry in %.1fs",
                         self.camera_id, err_msg[:120], wait)
             self.buffer.update_health(self.camera_id, fps=0,
                                        error=err_msg)
@@ -366,11 +367,13 @@ class FFmpegWorker(threading.Thread):
             # this, long waits (40s, 80s, 5min) make the Live View tile
             # appear to forget what was happening.
             deadline = time.time() + wait
-            while not self._stop_event.is_set() and time.time() < deadline:
-                remaining = max(0, int(deadline - time.time()))
+            while not self._stop_event.is_set():
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    break
                 self.buffer.update_health(
                     self.camera_id, fps=0,
-                    error=f"Retrying in {remaining}s (last error: {err_msg[:150]})",
+                    error=f"Retrying in {ceil(remaining)}s (last error: {err_msg[:150]})",
                 )
-                if self._stop_event.wait(min(5, remaining + 0.1)):
+                if self._stop_event.wait(min(5, remaining)):
                     return

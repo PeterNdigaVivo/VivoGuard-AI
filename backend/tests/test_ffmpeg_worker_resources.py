@@ -4,6 +4,7 @@ import sys
 import time
 from unittest.mock import Mock
 
+import pytest
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from app.stream.ffmpeg_worker import (
@@ -205,6 +206,41 @@ def test_ffmpeg_drops_an_incomplete_stderr_line_before_reporting_it(monkeypatch,
 
     buffer.update_health.assert_called_with(1, fps=0, error="synthetic decoder error")
     assert "synthetic-partial-detail" not in caplog.text
+
+
+@pytest.mark.parametrize("spawn_fails", [False, True])
+@pytest.mark.parametrize(("delay", "expected"), [(5, 6), (300, 299)])
+def test_rtsp_retries_are_spread_within_the_backoff_limit(monkeypatch, spawn_fails, delay, expected):
+    clock = [100.0]
+    attempts = []
+    worker = FFmpegWorker(1, "rtsp://camera.invalid/stream", buffer=Mock())
+    worker.backoff.current = delay
+    worker.backoff.maximum = 300
+    proc = Mock()
+    proc.poll.return_value = 1
+    proc.stdout.read.return_value = b""
+    proc.stderr.read.return_value = b""
+
+    def spawn(_command):
+        attempts.append(clock[0])
+        if len(attempts) == 2:
+            worker._stop_event.set()
+        elif spawn_fails:
+            raise OSError("synthetic spawn failure")
+        return proc
+
+    def wait(seconds):
+        clock[0] += seconds
+        return worker._stop_event.is_set()
+
+    monkeypatch.setattr("random.uniform", lambda low, high: (low + high) / 2)
+    monkeypatch.setattr("app.stream.ffmpeg_worker.time", Mock(wraps=time, time=lambda: clock[0]))
+    monkeypatch.setattr("app.stream.ffmpeg_worker._spawn_ffmpeg", spawn)
+    monkeypatch.setattr(worker._stop_event, "wait", wait)
+
+    worker.run()
+
+    assert attempts == [100.0, 100.0 + expected]
 
 
 def test_ffmpeg_watchdog_uses_the_current_childs_frame_progress(monkeypatch) -> None:

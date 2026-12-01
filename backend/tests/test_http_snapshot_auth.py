@@ -110,8 +110,10 @@ def test_http_timeout_reports_phase_without_exception_details(timeout, caplog):
     buffer.update_health.assert_called_with(9, fps=0, error=f"HTTP snapshot: {error}")
 
 
-@pytest.mark.parametrize(("delay", "jitter", "extra"), [(5, 1.25, 1.25), (299, 2, 1), (300, 2, 0)])
-def test_snapshot_retries_are_spread_within_the_backoff_limit(monkeypatch, delay, jitter, extra):
+@pytest.mark.parametrize(
+    ("delay", "position", "expected"), [(5, 0.625, 6.25), (299, 1, 300), (300, 0, 298), (300, 1, 300)],
+)
+def test_snapshot_retries_are_spread_within_the_backoff_limit(monkeypatch, delay, position, expected):
     clock = [100.0]
     waits = []
     worker = HttpSnapshotWorker(10, "https://camera.invalid/snapshot", buffer=Mock())
@@ -134,14 +136,14 @@ def test_snapshot_retries_are_spread_within_the_backoff_limit(monkeypatch, delay
         "app.stream.http_snapshot_worker.time",
         Mock(time=lambda: clock[0], monotonic=lambda: clock[0]),
     )
-    monkeypatch.setattr("random.uniform", lambda low, high: max(low, min(jitter, high)))
+    monkeypatch.setattr("random.uniform", lambda low, high: low + (high - low) * position)
     monkeypatch.setattr(worker, "_get_jpeg", get_jpeg)
     monkeypatch.setattr(worker._stop_event, "wait", wait)
 
     worker.run()
 
-    assert attempts == [100.0, 100.0 + delay + extra]
-    assert sum(waits) == delay + extra
+    assert attempts == [100.0, 100.0 + expected]
+    assert sum(waits) == expected
     assert all(0 < wait <= 5 for wait in waits)
 
 
