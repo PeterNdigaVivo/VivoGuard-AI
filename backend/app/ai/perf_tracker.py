@@ -33,6 +33,14 @@ FLUSH_EVERY = 100
 REDIS_KEY_FMT = "vg:perf:{camera_id}"
 REDIS_TTL_S = 24 * 3600
 
+_PUBLISH_OWNED_STATS_LUA = """
+if redis.call('get', KEYS[1]) ~= ARGV[1] or redis.call('get', KEYS[2]) ~= ARGV[1] then
+  return 0
+end
+redis.call('set', KEYS[3], ARGV[2], 'EX', tonumber(ARGV[3]))
+return 1
+"""
+
 
 def _summarise(samples: list[float]) -> dict:
     """avg/min/max/p50/p95/p99 for one stage's window. Empty → zeros.
@@ -64,11 +72,13 @@ def _summarise(samples: list[float]) -> dict:
 
 class PerfTracker:
     def __init__(self, camera_id: int, *, backend: str = "cpu",
-                 fmt: str = "pytorch", redis_client=None) -> None:
+                 fmt: str = "pytorch", redis_client=None,
+                 lease: tuple[str, str, str] | None = None) -> None:
         self.camera_id = int(camera_id)
         self.backend = backend
         self.fmt = fmt
         self._r = redis_client
+        self._lease = lease
         self.frame_count = 0
         self.last_completed_at: float | None = None
         # Per-stage rolling window (cleared on every flush).
@@ -106,24 +116,28 @@ class PerfTracker:
         # --- Redis: live per-stage breakdown for the System panel ----
         if self._r is not None:
             try:
-                self._r.set(
-                    REDIS_KEY_FMT.format(camera_id=self.camera_id),
-                    json.dumps({
-                        "camera_id":   self.camera_id,
-                        "frame_count": self.frame_count,
-                        "window_n":    window_n,
-                        "backend":     self.backend,
-                        "format":      self.fmt,
-                        "ts":          self.last_completed_at,
-                        "stages":      per_stage,    # full breakdown
-                        # headline total numbers hoisted for cheap reads
-                        "p50_ms":      total["p50"],
-                        "p95_ms":      total["p95"],
-                        "p99_ms":      total["p99"],
-                        "avg_ms":      total["avg"],
-                    }),
-                    ex=REDIS_TTL_S,
-                )
+                key = REDIS_KEY_FMT.format(camera_id=self.camera_id)
+                payload = json.dumps({
+                    "camera_id":   self.camera_id,
+                    "frame_count": self.frame_count,
+                    "window_n":    window_n,
+                    "backend":     self.backend,
+                    "format":      self.fmt,
+                    "ts":          self.last_completed_at,
+                    "stages":      per_stage,
+                    "p50_ms":      total["p50"],
+                    "p95_ms":      total["p95"],
+                    "p99_ms":      total["p99"],
+                    "avg_ms":      total["avg"],
+                })
+                if self._lease is None:
+                    self._r.set(key, payload, ex=REDIS_TTL_S)
+                else:
+                    lock, heartbeat, owner = self._lease
+                    self._r.eval(
+                        _PUBLISH_OWNED_STATS_LUA, 3, lock, heartbeat, key,
+                        owner, payload, REDIS_TTL_S,
+                    )
             except Exception as e:
                 log.debug("perf: redis write failed cam=%s: %s",
                           self.camera_id, e)

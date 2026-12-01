@@ -460,7 +460,8 @@ def _make_tracker(camera_id: int):
 
 
 def run_for_camera(camera_id: int, *, max_seconds: int = 0,
-                   poll_interval: float = 0.1) -> float | None:
+                   poll_interval: float = 0.1,
+                   lease: tuple[str, str, str] | None = None) -> float | None:
     """Run inference and return the last completed frame time, if any."""
     registry = DetectorRegistry()
     tracker  = _make_tracker(camera_id)
@@ -496,7 +497,7 @@ def run_for_camera(camera_id: int, *, max_seconds: int = 0,
     from app.ai.env_config import HardwareEnv
     _env = HardwareEnv.detect()
     perf = PerfTracker(camera_id, backend=_env.backend,
-                       fmt=_env.export_format, redis_client=pub)
+                       fmt=_env.export_format, redis_client=pub, lease=lease)
 
     # try/finally guarantees emit_final() flushes the tail window on
     # BOTH exit paths (max_seconds reached AND camera gone / no frame).

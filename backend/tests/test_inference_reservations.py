@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from app.ai import perf_tracker
 from app.database import Base
 from app.models import Camera
 from app.tasks import inference
@@ -31,6 +32,12 @@ class FakeRedis:
             self.ttls[lock] = int(ttls[0])
             self.values[heartbeat] = task_id
             self.ttls[heartbeat] = int(ttls[1])
+            return 1
+        if script == perf_tracker._PUBLISH_OWNED_STATS_LUA:
+            if self.values.get(lock) != task_id or self.values.get(heartbeat) != task_id:
+                return 0
+            payload, ttl = ttls
+            self.set(keys[2], payload, ex=ttl)
             return 1
         if script == inference._RECORD_COMPLETED_WORK_LUA:
             if self.values.get(lock) != task_id or self.values.get(heartbeat) != task_id:
@@ -242,7 +249,7 @@ def test_duplicate_delivery_does_not_run_inference_or_refresh_active_lease(monke
     finally:
         task.pop_request()
 
-    run.assert_called_once_with(camera_id, max_seconds=30)
+    run.assert_called_once_with(camera_id, max_seconds=30, lease=(lock, heartbeat, owner))
     assert snapshots[0] == snapshots[1]
     assert lock not in redis.values
     assert heartbeat not in redis.values
@@ -945,11 +952,48 @@ def test_camera_completion_keeps_ownership_and_newer_proof(
     assert redis.get(lock) == redis.get(heartbeat) == owner_after
 
 
+@pytest.mark.parametrize(
+    ("lock_owner", "heartbeat_owner", "accepted"),
+    [("original", "original", True), ("new", "new", False), ("original", None, False)],
+)
+def test_live_perf_flush_requires_current_lease(monkeypatch, lock_owner, heartbeat_owner, accepted):
+    from contextlib import nullcontext
+
+    from app import database
+
+    camera_id = 7
+    lock = inference.LOCK_KEY_FMT.format(camera_id=camera_id)
+    heartbeat = inference.HB_KEY_FMT.format(camera_id=camera_id)
+    key = perf_tracker.REDIS_KEY_FMT.format(camera_id=camera_id)
+    redis = FakeRedis()
+    tracker = perf_tracker.PerfTracker(camera_id, redis_client=redis, lease=(lock, heartbeat, "original"))
+    monkeypatch.setattr(perf_tracker, "time", SimpleNamespace(time=lambda: 250.0))
+    db = MagicMock()
+    monkeypatch.setattr(database, "SessionLocal", lambda: nullcontext(db))
+    tracker.record("total", 25.0)
+    tracker.record_frame()
+    prior = json.dumps({"ts": 200.0, "window_n": 1})
+    redis.set(key, prior, ex=100)
+    redis.set(lock, lock_owner, ex=inference.LOCK_TTL)
+    if heartbeat_owner is not None:
+        redis.set(heartbeat, heartbeat_owner, ex=inference.HB_TTL)
+
+    tracker.emit_final()
+
+    if accepted:
+        assert json.loads(redis.get(key))["ts"] == 250.0
+        assert redis.ttls[key] == perf_tracker.REDIS_TTL_S
+    else:
+        assert redis.get(key) == prior
+        assert redis.ttls[key] == 100
+    db.add.assert_called_once()
+    db.commit.assert_called_once()
+
+
 def test_inference_perf_tail_retains_last_completed_frame_time(monkeypatch):
     from contextlib import nullcontext
 
     from app import database
-    from app.ai import perf_tracker
 
     clock = SimpleNamespace(now=50.25)
     redis = MagicMock()

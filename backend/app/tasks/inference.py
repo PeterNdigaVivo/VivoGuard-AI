@@ -866,7 +866,9 @@ def run_camera_inference(self, camera_id: int, *, max_seconds: int = RUN_SECONDS
                 camera_id, task_id,
             )
             return
-        last_completed_at = run_for_camera(camera_id, max_seconds=max_seconds)
+        last_completed_at = run_for_camera(
+            camera_id, max_seconds=max_seconds, lease=(lock, hb, task_id),
+        )
         # A task can end long after its last completed frame. Preserve the
         # work timestamp so an idle tail cannot reset the coverage gap.
         observed_at = time.time()
