@@ -66,8 +66,8 @@ def test_started_camera_uses_saved_transport_and_tracks_full_runtime(
             pass
 
     class _Db:
-        def add(self, _row):
-            pass
+        def add(self, row):
+            self.started_at = row.started_at
 
     monkeypatch.setattr(
         "app.tasks.recorder._substream_url", lambda _cam: "rtsp://redacted",
@@ -79,7 +79,8 @@ def test_started_camera_uses_saved_transport_and_tracks_full_runtime(
 
     seconds = 7 * 60 * 60
     camera = SimpleNamespace(id=7, store_id=3, rtsp_transport=saved_transport)
-    assert _start_camera(_Db(), _Redis(), camera, "window", seconds)
+    db = _Db()
+    assert _start_camera(db, _Redis(), camera, "window", seconds)
     args = spawn.call_args.args[0]
     assert args[args.index("-rtsp_transport") + 1] == expected_flag
     assert args[args.index("-i") - 2 : args.index("-i")] == ["-timeout", "30000000"]
@@ -90,7 +91,8 @@ def test_started_camera_uses_saved_transport_and_tracks_full_runtime(
     assert output.suffix == ".mp4"
     assert writes == [(
         "vg:recording:pid:7",
-        {"pid": 321, "window_id": "window", "path": str(output)},
+        {"pid": 321, "window_id": "window", "path": str(output),
+         "started_at": db.started_at.timestamp()},
         {"ex": seconds + 10 * 60},
     )]
 
@@ -670,9 +672,9 @@ def test_stale_pid_cannot_credit_or_stop_another_source_recorder(monkeypatch, tm
     kill = Mock()
     monkeypatch.setattr(recorder.os, "kill", kill)
 
-    active, live, dead = recorder._recording_coverage_ids(redis, "current", {2})
+    active, live, starting, dead = recorder._recording_coverage_ids(redis, "current", {2})
 
-    assert active == live == set()
+    assert active == live == starting == set()
     assert dead == {stale}
     assert not recorder._any_recording_alive(redis)
     assert _stop_tracked_camera_recorder(redis, 2)
@@ -792,6 +794,51 @@ def test_repairs_only_missing_live_recorders_with_retry_bound(monkeypatch) -> No
     assert _repair_missing_recordings(db, redis, "current", 600) == 0
     assert db.commits == 2
     assert sleeps == [5]
+
+
+@pytest.mark.parametrize(("started_at", "alive", "should_repair"), [
+    (911.0, True, False),
+    (910.0, True, True),
+    (1001.0, True, True),
+    (None, True, True),
+    (999.0, False, True),
+])
+def test_repair_waits_only_for_recent_live_recorder_startup(
+    monkeypatch, started_at, alive, should_repair,
+):
+    redis = _RepairRedis()
+    camera = SimpleNamespace(id=2, store_id=1)
+    key = "vg:recording:pid:2"
+    tracking = json.loads(redis.values[key])
+    if started_at is not None:
+        tracking["started_at"] = started_at
+    redis.values[key] = json.dumps(tracking)
+    monkeypatch.setattr(recorder, "_key_cameras", lambda _db: [camera])
+    monkeypatch.setattr(recorder, "_pid_is_ffmpeg", lambda *_args, **_kwargs: alive)
+    monkeypatch.setattr(recorder, "_recording_output_has_data", lambda _path: False)
+    monkeypatch.setattr(recorder.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(recorder.time, "sleep", Mock())
+    monkeypatch.setattr(recorder, "_close_dead_recording_attempts", Mock())
+    monkeypatch.setattr(recorder, "_close_stale_camera_recordings", Mock())
+    stop = Mock(return_value=True)
+    start = Mock(return_value=True)
+    monkeypatch.setattr(recorder, "_stop_tracked_camera_recorder", stop)
+    monkeypatch.setattr(recorder, "_start_camera", start)
+
+    db = Mock()
+    health = recorder._recording_health_snapshot(db, redis, "current")
+    assert health["cameras_recording"] == 0
+    assert health["recorders_missing_with_live_process"] == int(alive)
+    assert "vg:recording:proven:2" not in redis.values
+
+    assert _repair_missing_recordings(db, redis, "current", 600) == int(should_repair)
+    if should_repair:
+        stop.assert_called_once_with(redis, 2)
+        start.assert_called_once_with(db, redis, camera, "current", 600)
+    else:
+        stop.assert_not_called()
+        start.assert_not_called()
+        assert not redis.locks
 
 
 @pytest.mark.parametrize("failure", [PermissionError("private diagnostic"), None])

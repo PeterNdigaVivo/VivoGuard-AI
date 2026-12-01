@@ -63,7 +63,7 @@ _WINDOWS = [
     (20, 24, "2000", 14400),
 ]
 
-_PID_KEY_FMT = "vg:recording:pid:{cam}"          # → json {pid, window_id, path}
+_PID_KEY_FMT = "vg:recording:pid:{cam}"          # → json {pid, window_id, path, started_at}
 _REPAIR_KEY_FMT = "vg:recording:repair:{cam}"
 _PROVEN_KEY_FMT = "vg:recording:proven:{cam}"
 _CURRENT_WINDOW_KEY = "vg:recording:current_window"
@@ -90,6 +90,8 @@ _REPAIR_SETTLE_SECONDS = 5
 _RECORDING_OUTPUT_MAX_STALE_SECONDS = 180
 # Bound stalled socket reads even when there is no fresh frame to trigger repair.
 _RECORDER_RTSP_IO_TIMEOUT_US = 30_000_000
+# Give the RTSP handshake and the next 60-second tick time to observe media.
+_RECORDING_STARTUP_GRACE_SECONDS = 90
 
 
 def _tracking_ttl(seconds: int) -> int:
@@ -277,7 +279,10 @@ def _start_camera(db, r, cam, window_id: str, seconds: int) -> bool:
     try:
         registered = r.set(
             _PID_KEY_FMT.format(cam=cam.id),
-            json.dumps({"pid": proc.pid, "window_id": window_id, "path": str(out_path)}),
+            json.dumps({
+                "pid": proc.pid, "window_id": window_id, "path": str(out_path),
+                "started_at": started_at.timestamp(),
+            }),
             ex=_tracking_ttl(seconds),
         )
     except Exception:
@@ -479,11 +484,13 @@ def _any_recording_alive(r) -> bool:
 
 def _recording_coverage_ids(
     r, window_id: str, expected_ids: set[int],
-) -> tuple[set[int], set[int], set[str]]:
-    """Return fresh camera IDs, live process camera IDs and dead attempt paths."""
+) -> tuple[set[int], set[int], set[int], set[str]]:
+    """Return recording, live and starting camera IDs plus dead attempt paths."""
     active_ids: set[int] = set()
     live_process_ids: set[int] = set()
+    starting_ids: set[int] = set()
     dead_paths: set[str] = set()
+    now = time.time()
     for key in r.scan_iter(match="vg:recording:pid:*", count=200):
         try:
             item = json.loads(r.get(key) or "{}")
@@ -498,6 +505,13 @@ def _recording_coverage_ids(
                 live_process_ids.add(camera_id)
                 if _recording_output_has_data(path):
                     active_ids.add(camera_id)
+                elif path:
+                    started_at = item.get("started_at")
+                    if (
+                        type(started_at) in (int, float)
+                        and 0 <= now - started_at < _RECORDING_STARTUP_GRACE_SECONDS
+                    ):
+                        starting_ids.add(camera_id)
             elif path:
                 dead_paths.add(path)
         except Exception:
@@ -518,7 +532,7 @@ def _recording_coverage_ids(
             # Health collection must remain read-safe even when Redis is
             # briefly unable to persist the recovery hint.
             pass
-    return active_ids, live_process_ids, dead_paths
+    return active_ids, live_process_ids, starting_ids, dead_paths
 
 
 def _has_complete_mp4_media_box(output: Path, file_size: int) -> bool:
@@ -607,9 +621,9 @@ def _recording_health_snapshot(db, r, window_id: str | None, *,
     """Return aggregate expected-camera coverage without exposing identities."""
     cameras = _key_cameras(db) if window_id else []
     expected_ids = {int(camera.id) for camera in cameras}
-    active_ids, live_process_ids, _ = (
+    active_ids, live_process_ids, _, _ = (
         _recording_coverage_ids(r, window_id, expected_ids)
-        if window_id else (set(), set(), set())
+        if window_id else (set(), set(), set(), set())
     )
     # A vg:frame key proves fresh pixels reached the streamer within its
     # short TTL. Its absence does not prove the camera/NVR feed is offline:
@@ -807,10 +821,10 @@ def _repair_missing_recordings(
 ) -> int:
     """Restart only missing live-camera recorders, with bounded retries."""
     cameras = {int(camera.id): camera for camera in _key_cameras(db)}
-    active_ids, _, dead_paths = _recording_coverage_ids(r, window_id, set(cameras))
+    active_ids, _, starting_ids, dead_paths = _recording_coverage_ids(r, window_id, set(cameras))
     _close_dead_recording_attempts(db, window_id, dead_paths)
     repaired = 0
-    for camera_id in sorted(set(cameras) - active_ids):
+    for camera_id in sorted(set(cameras) - active_ids - starting_ids):
         # Do not create futile rows for an offline feed, and do not retry a
         # camera more than once per five minutes when a second RTSP connection
         # is refused. The authoritative streamer remains untouched.
