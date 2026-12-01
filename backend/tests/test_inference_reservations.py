@@ -21,13 +21,29 @@ class FakeRedis:
     def llen(self, key: str) -> int:
         return self.queue_depths.get(key, 0)
 
-    def eval(self, script, _key_count, lock, heartbeat, task_id, *ttls):
+    def eval(self, script, key_count, *arguments):
+        keys, values = arguments[:key_count], arguments[key_count:]
+        lock, heartbeat = keys[:2]
+        task_id, *ttls = values
         if script == inference._CLAIM_LUA:
             if self.values.get(lock) != task_id or self.values.get(heartbeat) == task_id:
                 return 0
             self.ttls[lock] = int(ttls[0])
             self.values[heartbeat] = task_id
             self.ttls[heartbeat] = int(ttls[1])
+            return 1
+        if script == inference._RECORD_COMPLETED_WORK_LUA:
+            if self.values.get(lock) != task_id or self.values.get(heartbeat) != task_id:
+                return 0
+            completion_key = keys[2]
+            completed, observed_at, ttl = ttls
+            try:
+                previous = float(self.values.get(completion_key))
+            except (TypeError, ValueError):
+                previous = None
+            if previous is not None and float(completed) <= previous <= observed_at:
+                return 0
+            self.set(completion_key, completed, ex=ttl)
             return 1
         if script == inference._RELEASE_LUA:
             released = 0
@@ -874,6 +890,59 @@ def test_camera_task_records_completed_frame_time_before_idle_tail(monkeypatch):
         FakeLastRunRedis({camera_id: completed}), [camera_id], now=1_100.0,
     )
     assert health["standard_camera_ids_overdue"] == [camera_id]
+
+
+@pytest.mark.parametrize(
+    ("lease_state", "previous", "expected", "writes"),
+    [
+        ("replaced", "700", "700", False),
+        ("expired", None, None, False),
+        ("current", "700", "700", False),
+        ("current", "1200", "500.0", True),
+        ("current", "invalid", "500.0", True),
+    ],
+)
+def test_camera_completion_keeps_ownership_and_newer_proof(
+    monkeypatch, lease_state, previous, expected, writes,
+):
+    from app.ai import inference_worker
+
+    camera_id = 7
+    owner = "test-task"
+    redis = FakeRedis()
+    lock = inference.LOCK_KEY_FMT.format(camera_id=camera_id)
+    heartbeat = inference.HB_KEY_FMT.format(camera_id=camera_id)
+    completion = inference.LAST_RUN_KEY_FMT.format(camera_id=camera_id)
+    redis.set(lock, owner, ex=inference.PENDING_LOCK_TTL)
+    if previous is not None:
+        redis.set(completion, previous, ex=100)
+
+    def analyze(*_args, **_kwargs):
+        if lease_state == "replaced":
+            redis.set(lock, "next-task", ex=inference.LOCK_TTL)
+            redis.set(heartbeat, "next-task", ex=inference.HB_TTL)
+        if lease_state == "expired":
+            redis.values.pop(lock)
+        return 500.0
+
+    monkeypatch.setattr(inference, "_redis", lambda: redis)
+    monkeypatch.setattr(inference, "time", SimpleNamespace(time=lambda: 1000.0))
+    monkeypatch.setattr(inference_worker, "run_for_camera", analyze)
+
+    task = inference.run_camera_inference
+    task.push_request(id=owner)
+    try:
+        task.run(camera_id, max_seconds=30)
+    finally:
+        task.pop_request()
+
+    assert redis.get(completion) == expected
+    if writes:
+        assert redis.ttls[completion] == 24 * 60 * 60
+    elif previous is not None:
+        assert redis.ttls[completion] == 100
+    owner_after = "next-task" if lease_state == "replaced" else None
+    assert redis.get(lock) == redis.get(heartbeat) == owner_after
 
 
 def test_inference_perf_tail_retains_last_completed_frame_time(monkeypatch):

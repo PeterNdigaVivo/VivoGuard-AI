@@ -103,6 +103,18 @@ redis.call('set', KEYS[2], ARGV[1], 'EX', tonumber(ARGV[3]))
 return 1
 """
 
+_RECORD_COMPLETED_WORK_LUA = """
+if redis.call('get', KEYS[1]) ~= ARGV[1] or redis.call('get', KEYS[2]) ~= ARGV[1] then
+  return 0
+end
+local previous = tonumber(redis.call('get', KEYS[3]))
+if previous and previous >= tonumber(ARGV[2]) and previous <= tonumber(ARGV[3]) then
+  return 0
+end
+redis.call('set', KEYS[3], ARGV[2], 'EX', tonumber(ARGV[4]))
+return 1
+"""
+
 _RELEASE_LUA = """
 local released = 0
 if redis.call('get', KEYS[1]) == ARGV[1] then
@@ -857,12 +869,14 @@ def run_camera_inference(self, camera_id: int, *, max_seconds: int = RUN_SECONDS
         last_completed_at = run_for_camera(camera_id, max_seconds=max_seconds)
         # A task can end long after its last completed frame. Preserve the
         # work timestamp so an idle tail cannot reset the coverage gap.
-        work_timestamp = _valid_last_run_timestamp(last_completed_at, now=time.time())
+        observed_at = time.time()
+        work_timestamp = _valid_last_run_timestamp(last_completed_at, now=observed_at)
         if work_timestamp is not None:
-            r.set(
+            # A delayed worker may have outlived its ownership. Keep newer proof.
+            r.eval(
+                _RECORD_COMPLETED_WORK_LUA, 3, lock, hb,
                 LAST_RUN_KEY_FMT.format(camera_id=camera_id),
-                str(work_timestamp),
-                ex=24 * 60 * 60,
+                task_id, str(work_timestamp), observed_at, 24 * 60 * 60,
             )
     except Exception as e:
         log.exception("inference.run_camera camera=%s failed: %s", camera_id, e)
