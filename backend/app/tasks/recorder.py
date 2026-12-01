@@ -92,6 +92,8 @@ _RECORDER_FAILURE_REASONS = {
     "stream_not_found",
     "invalid_stream_data",
     "unsupported_output_codec",
+    "ffmpeg_input_einval",
+    "ffmpeg_output_einval",
     "ffmpeg_einval",
     "output_path_unavailable",
     "unclassified",
@@ -209,6 +211,18 @@ def _classify_ffmpeg_exit(stderr: bytes, *, returncode: int | None = None) -> st
         return "invalid_stream_data"
     if "codec not currently supported in container" in message:
         return "unsupported_output_codec"
+    # FFmpeg may report the stage in a generic error line without naming the
+    # endpoint. Only use stage-specific categories when stderr identifies it.
+    for line in message.splitlines():
+        line = line.rstrip()
+        if line.endswith(("error opening input: invalid argument",
+                          "error opening input files: invalid argument")):
+            return "ffmpeg_input_einval"
+        if line.endswith(("error opening output: invalid argument",
+                          "error opening output files: invalid argument")) or (
+            "could not write header" in line and line.endswith(": invalid argument")
+        ):
+            return "ffmpeg_output_einval"
     # FFmpeg 7 returns negative AVERROR values. POSIX exposes the low byte.
     # EINVAL alone cannot identify whether input, codec or output failed.
     if message.rstrip().endswith("invalid argument") or returncode == (-errno.EINVAL & 0xFF):

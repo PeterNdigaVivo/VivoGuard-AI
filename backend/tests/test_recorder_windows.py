@@ -218,7 +218,36 @@ def test_ffmpeg_exit_reason_classifies_connection_limit() -> None:
         "unsupported_output_codec",
     ),
     (b"", 234, "ffmpeg_einval"),
-    (b"Error opening output files: Invalid argument", 1, "ffmpeg_einval"),
+    (
+        b"[in#0 @ 0x123] Error opening input: Invalid argument\n"
+        b"Error opening input file rtsp://operator:example-secret@camera.invalid/\n"
+        b"Error opening input files: Invalid argument\n",
+        234,
+        "ffmpeg_input_einval",
+    ),
+    (
+        b"Error opening input files: Invalid argument\n",
+        1,
+        "ffmpeg_input_einval",
+    ),
+    (
+        b"Error opening output files: Invalid argument",
+        1,
+        "ffmpeg_output_einval",
+    ),
+    (
+        b"[out#0/mp4 @ 0x123] Could not write header "
+        b"(incorrect codec parameters ?): Invalid argument\n",
+        234,
+        "ffmpeg_output_einval",
+    ),
+    (b"Error initializing filters: Invalid argument", 1, "ffmpeg_einval"),
+    (
+        b"[rtsp] method DESCRIBE failed: 401 Unauthorized\n"
+        b"Error opening input files: Invalid argument",
+        234,
+        "authentication_failed",
+    ),
     (b"RTSP/1.0 401 Unauthorized", 234, "authentication_failed"),
     (b"Unexpected failure", 1, "unclassified"),
 ])
@@ -228,11 +257,16 @@ def test_ffmpeg_exit_preserves_specific_reason_before_errno_fallback(
     assert _classify_ffmpeg_exit(stderr, returncode=returncode) == reason
 
 
-def test_recorder_watcher_reports_einval_without_persisting_stderr(caplog):
+@pytest.mark.parametrize(("detail", "reason"), [
+    (b"", "ffmpeg_einval"),
+    (b"Error opening input files: Invalid argument\n", "ffmpeg_input_einval"),
+    (b"Error opening output files: Invalid argument\n", "ffmpeg_output_einval"),
+])
+def test_recorder_watcher_reports_einval_without_persisting_stderr(caplog, detail, reason):
     redis = Mock()
     proc = SimpleNamespace(
         returncode=234,
-        communicate=lambda: (b"", b"rtsp://operator:example-secret@camera.invalid/"),
+        communicate=lambda: (b"", b"rtsp://operator:example-secret@camera.invalid/\n" + detail),
     )
 
     _watch_recorder_exit(proc, camera_id=7, r=redis, tracking="attempt")
@@ -240,10 +274,10 @@ def test_recorder_watcher_reports_einval_without_persisting_stderr(caplog):
     redis.eval.assert_called_once_with(
         recorder._RECORD_CURRENT_EXIT_LUA, 2,
         "vg:recording:pid:7", "vg:recording:failure:7",
-        "attempt", "ffmpeg_einval", 24 * 3600,
+        "attempt", reason, 24 * 3600,
     )
     redis.set.assert_not_called()
-    assert "reason=ffmpeg_einval" in caplog.text
+    assert f"reason={reason}" in caplog.text
     assert "example-secret" not in caplog.text
     assert "camera.invalid" not in caplog.text
 
@@ -635,7 +669,7 @@ def test_recording_health_aggregates_safe_failure_reasons(monkeypatch) -> None:
     redis.values["vg:recording:failure:2"] = "output_path_unavailable"
     redis.values["vg:recording:failure:3"] = "rtsp://should-never-be-exposed"
     redis.values["vg:recording:failure:4"] = "ffmpeg_einval"
-    redis.values["vg:recording:failure:5"] = "unsupported_output_codec"
+    redis.values["vg:recording:failure:5"] = "ffmpeg_output_einval"
 
     result = _recording_health_snapshot(
         object(), redis, "current", now=1_000.0,
@@ -645,7 +679,7 @@ def test_recording_health_aggregates_safe_failure_reasons(monkeypatch) -> None:
         "output_path_unavailable": 1,
         "unclassified": 1,
         "ffmpeg_einval": 1,
-        "unsupported_output_codec": 1,
+        "ffmpeg_output_einval": 1,
     }
     assert result["recorders_missing_without_failure_reason"] == 0
     assert "rtsp" not in json.dumps(result)
