@@ -246,6 +246,54 @@ def test_open_close_backfill_excludes_completed_clips_before_limit():
         assert [alert.id for alert, _event in rows] == [alert.id for alert in alerts[2:5]]
 
 
+def test_clip_recovery_respects_terminal_clip_retention(monkeypatch, tmp_path):
+    monkeypatch.setattr(recorder.settings, "recording_alert_clip_retention_hours", 2)
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(hours=3)
+    recent = now - timedelta(hours=1)
+    cases = [
+        ("dismissed", old, None, False),
+        ("resolved", old, None, False),
+        ("confirmed", old, old, False),
+        ("new", old, None, True),
+        ("escalated", old, None, True),
+        ("confirmed", old, None, True),
+        ("dismissed", recent, None, True),
+    ]
+    with _session() as db:
+        camera = Camera(
+            name="Retention Camera", brand="generic", connection_type="lan_rtsp",
+            host="127.0.0.1",
+        )
+        db.add(camera)
+        db.flush()
+        source = tmp_path / "source.mp4"
+        source.write_bytes(b"synthetic source")
+        db.add(RecordingClip(
+            camera_id=camera.id, window_id="window", file_path=str(source),
+            started_at=now - timedelta(hours=4), ended_at=now, status="completed",
+        ))
+        expected = set()
+        for status, timestamp, resolved_at, recoverable in cases:
+            event = DetectionEvent(
+                camera_id=camera.id, detection_type="shop_open_close", confidence=0.9,
+                bbox_json=[0, 0, 1, 1], timestamp=timestamp, extra={},
+            )
+            db.add(event)
+            db.flush()
+            alert = Alert(
+                event_id=event.id, status=status, created_at=timestamp, resolved_at=resolved_at,
+            )
+            db.add(alert)
+            db.flush()
+            if recoverable:
+                expected.add(alert.id)
+
+        since = now - timedelta(hours=4)
+        assert {row[0].id for row in _pending_alert_clip_rows(db, since)} == expected
+        assert {row[0].id for row in _pending_open_close_clip_rows(db, since)} == expected
+
+
 @pytest.mark.parametrize(
     ("successful_source", "expected_attempts"),
     [(3, [3]), (2, [3, 2]), (None, [3, 2])],

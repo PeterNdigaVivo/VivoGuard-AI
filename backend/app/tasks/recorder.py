@@ -1134,6 +1134,20 @@ def _missing_alert_clip_path():
     return or_(path.is_(None), path == "")
 
 
+def _alert_clip_retention_cutoff() -> datetime:
+    hours = int(getattr(settings, "recording_alert_clip_retention_hours", 48))
+    return datetime.now(timezone.utc) - timedelta(hours=hours)
+
+
+def _alert_clip_retention_expired(cutoff: datetime):
+    from app.models import Alert
+
+    return and_(
+        Alert.created_at < cutoff,
+        or_(Alert.status.in_(("dismissed", "resolved")), Alert.resolved_at.is_not(None)),
+    )
+
+
 def _pending_alert_clip_rows(db, since: datetime, *, limit: int = 1000):
     """Return bounded clip candidates without letting completed work starve it.
 
@@ -1154,6 +1168,7 @@ def _pending_alert_clip_rows(db, since: datetime, *, limit: int = 1000):
                   Alert.created_at >= since,
                   _source_recording_at(DetectionEvent.timestamp),
                   _missing_alert_clip_path(),
+                  ~_alert_clip_retention_expired(_alert_clip_retention_cutoff()),
               )
               .order_by(Alert.created_at.asc(),
                         RecordingClip.started_at.desc())
@@ -1169,7 +1184,8 @@ def _pending_open_close_clip_rows(db, since: datetime, *, limit: int = 200):
               .join(DetectionEvent, DetectionEvent.id == Alert.event_id)
               .filter(Alert.created_at >= since,
                       DetectionEvent.detection_type == "shop_open_close",
-                      _missing_alert_clip_path())
+                      _missing_alert_clip_path(),
+                      ~_alert_clip_retention_expired(_alert_clip_retention_cutoff()))
               .order_by(Alert.created_at.desc(), Alert.id.desc())
               .limit(limit)
               .all())
@@ -1290,11 +1306,9 @@ def prune_alert_clips() -> None:
     past the normal window. Dismissed false alerts and explicitly resolved
     incidents are terminal and can follow the standard retention policy.
     """
-    from datetime import timedelta
     from app.database import SessionLocal
     from app.services.incident_foundations import sync_evidence_manifest
-    hours = int(getattr(settings, "recording_alert_clip_retention_hours", 48))
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+    cutoff = _alert_clip_retention_cutoff()
     cleared = 0
     failed = 0
     with SessionLocal() as db:
@@ -1336,14 +1350,7 @@ def _prunable_alert_clip_rows(db, cutoff: datetime):
     from app.models import Alert, DetectionEvent
     return (db.query(Alert, DetectionEvent)
               .join(DetectionEvent, DetectionEvent.id == Alert.event_id)
-              .filter(
-                  Alert.created_at < cutoff,
-                  or_(
-                      Alert.status == "dismissed",
-                      Alert.status == "resolved",
-                      Alert.resolved_at.is_not(None),
-                  ),
-              )
+              .filter(_alert_clip_retention_expired(cutoff))
               .all())
 
 
