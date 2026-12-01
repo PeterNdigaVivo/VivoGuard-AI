@@ -48,7 +48,7 @@ from uuid import uuid4
 
 import redis
 from filelock import FileLock, Timeout
-from sqlalchemy import or_
+from sqlalchemy import and_, or_
 
 from app.config import settings
 from app.tasks.celery_app import celery_app
@@ -342,6 +342,19 @@ def _start_window(db, r, window_id: str, seconds: int) -> int:
     return started
 
 
+def _source_recording_at(event_timestamp):
+    """Exclude known unusable source rows before applying candidate limits."""
+    from app.models import RecordingClip
+
+    return and_(
+        RecordingClip.status.in_(("recording", "completed")),
+        RecordingClip.file_path.is_not(None),
+        RecordingClip.file_path != "",
+        RecordingClip.started_at <= event_timestamp,
+        or_(RecordingClip.ended_at.is_(None), RecordingClip.ended_at >= event_timestamp),
+    )
+
+
 def _entrance_clip_for(db, ev, ev_ts):
     """Entrance-camera preference for store-open clips (Issue 3, Aug
     2026): shop_opened_via_occupancy / inferred alerts anchor on
@@ -362,13 +375,9 @@ def _entrance_clip_for(db, ev, ev_ts):
     entrance = entrance_camera_ids(db, int(store_id))
     if not entrance or ev.camera_id in entrance:
         return None
-    # No status filter: window files are deleted at rollover anyway, so
-    # the Path.exists() check at every call site is the real gate — a
-    # status filter only created a boundary race for alerts processed
-    # right after a window transition.
     candidates = (db.query(RecordingClip)
                     .filter(RecordingClip.camera_id.in_(sorted(entrance)),
-                            RecordingClip.started_at <= ev_ts)
+                            _source_recording_at(ev_ts))
                     .order_by(RecordingClip.started_at.desc())
                     .limit(20)
                     .all())
@@ -1143,10 +1152,7 @@ def _pending_alert_clip_rows(db, since: datetime, *, limit: int = 1000):
                     RecordingClip.camera_id == DetectionEvent.camera_id)
               .filter(
                   Alert.created_at >= since,
-                  RecordingClip.status.in_(("recording", "completed")),
-                  DetectionEvent.timestamp >= RecordingClip.started_at,
-                  or_(RecordingClip.ended_at.is_(None),
-                      RecordingClip.ended_at >= DetectionEvent.timestamp),
+                  _source_recording_at(DetectionEvent.timestamp),
                   _missing_alert_clip_path(),
               )
               .order_by(Alert.created_at.asc(),
@@ -1261,7 +1267,7 @@ def _recover_pending_clips() -> None:
                 continue
             candidates = (db.query(RecordingClip)
                             .filter(RecordingClip.camera_id == ev.camera_id,
-                                    RecordingClip.started_at <= ev_ts)
+                                    _source_recording_at(ev_ts))
                             .order_by(RecordingClip.started_at.desc())
                             .limit(20)
                             .all())

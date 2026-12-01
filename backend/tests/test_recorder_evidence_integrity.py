@@ -60,7 +60,8 @@ def test_source_coverage_requires_nonempty_media(tmp_path, status):
     assert _recording_covers_event(clip, event_ts)
 
 
-def test_entrance_selection_skips_newer_non_covering_recording(tmp_path):
+@pytest.mark.parametrize("unusable", ["ended", "missing_path", "empty_path", "deleted"])
+def test_entrance_selection_filters_unusable_rows_before_limit(tmp_path, unusable):
     db = _session()
     store = Store(name="Evidence Store", country="Kenya")
     db.add(store); db.flush()
@@ -80,20 +81,28 @@ def test_entrance_selection_skips_newer_non_covering_recording(tmp_path):
     ))
     event_ts = datetime(2026, 8, 24, 9, 30, tzinfo=timezone.utc)
     valid_path = tmp_path / "valid.mp4"
-    expired_path = tmp_path / "expired.mp4"
+    unusable_path = tmp_path / "unusable.mp4"
     valid_path.write_bytes(b"valid")
-    expired_path.write_bytes(b"expired")
+    unusable_path.write_bytes(b"unusable")
     valid = RecordingClip(
         camera_id=entrance.id, store_id=store.id, window_id="valid",
         file_path=str(valid_path), started_at=event_ts - timedelta(hours=1),
         ended_at=event_ts + timedelta(minutes=1), status="completed",
     )
-    expired = RecordingClip(
-        camera_id=entrance.id, store_id=store.id, window_id="expired",
-        file_path=str(expired_path), started_at=event_ts - timedelta(minutes=10),
-        ended_at=event_ts - timedelta(minutes=5), status="completed",
-    )
-    db.add_all([valid, expired]); db.flush()
+    paths = {"missing_path": None, "empty_path": ""}
+    ended_at = event_ts + timedelta(minutes=1)
+    if unusable == "ended":
+        ended_at = event_ts - timedelta(minutes=5)
+    status = "deleted" if unusable == "deleted" else "completed"
+    db.add(valid)
+    for index in range(21):
+        db.add(RecordingClip(
+            camera_id=entrance.id, store_id=store.id, window_id=f"unusable-{index}",
+            file_path=paths.get(unusable, str(unusable_path)),
+            started_at=event_ts - timedelta(minutes=10, seconds=index),
+            ended_at=ended_at, status=status,
+        ))
+    db.flush()
     event = DetectionEvent(
         camera_id=anchor.id, detection_type="shop_open_close", confidence=1,
         bbox_json=[0, 0, 1, 1], timestamp=event_ts,
@@ -151,7 +160,8 @@ def test_cross_camera_evidence_requires_same_store_entrance(tmp_path):
     assert _clip_source_matches_event(db, event, valid) is False
 
 
-def test_pending_clip_batch_excludes_completed_work_before_limit(tmp_path):
+@pytest.mark.parametrize("unusable_path", [None, ""])
+def test_pending_clip_batch_excludes_completed_work_and_pathless_rows(tmp_path, unusable_path):
     db = _session()
     camera = Camera(
         name="Busy Camera", brand="generic", connection_type="lan_rtsp",
@@ -161,11 +171,16 @@ def test_pending_clip_batch_excludes_completed_work_before_limit(tmp_path):
     now = datetime(2026, 8, 25, 9, 0, tzinfo=timezone.utc)
     source = tmp_path / "source.mp4"
     source.write_bytes(b"recording")
-    db.add(RecordingClip(
+    recording = RecordingClip(
         camera_id=camera.id, window_id="busy", file_path=str(source),
         started_at=now - timedelta(hours=1),
         ended_at=now + timedelta(hours=1), status="completed",
-    ))
+    )
+    pathless = RecordingClip(
+        camera_id=camera.id, window_id="pathless", file_path=unusable_path,
+        started_at=now - timedelta(minutes=30), ended_at=None, status="recording",
+    )
+    db.add_all([recording, pathless])
     completed_event = DetectionEvent(
         camera_id=camera.id, detection_type="intrusion", confidence=0.9,
         bbox_json=[0, 0, 1, 1], timestamp=now,
@@ -189,7 +204,9 @@ def test_pending_clip_batch_excludes_completed_work_before_limit(tmp_path):
         db, now - timedelta(hours=2), limit=1,
     )
 
-    assert [alert.id for alert, _event, _clip in rows] == [missing_alert.id]
+    assert [(alert.id, clip.id) for alert, _event, clip in rows] == [
+        (missing_alert.id, recording.id),
+    ]
 
 
 def test_open_close_backfill_excludes_completed_clips_before_limit():
