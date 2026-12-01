@@ -95,12 +95,12 @@ CRITICAL_DETECTION_TYPES = frozenset({
 })
 
 _CLAIM_LUA = """
-if redis.call('get', KEYS[1]) == ARGV[1] then
-  redis.call('expire', KEYS[1], tonumber(ARGV[2]))
-  redis.call('set', KEYS[2], ARGV[1], 'EX', tonumber(ARGV[3]))
-  return 1
+if redis.call('get', KEYS[1]) ~= ARGV[1] or redis.call('get', KEYS[2]) == ARGV[1] then
+  return 0
 end
-return 0
+redis.call('expire', KEYS[1], tonumber(ARGV[2]))
+redis.call('set', KEYS[2], ARGV[1], 'EX', tonumber(ARGV[3]))
+return 1
 """
 
 _RELEASE_LUA = """
@@ -483,7 +483,7 @@ def _standard_gap_health(
 def _claim_reserved_task(
     r: redis.Redis, *, lock: str, heartbeat: str, task_id: str,
 ) -> bool:
-    """Atomically convert this task's pending reservation to an active lock."""
+    """Atomically claim this task's pending reservation once per heartbeat."""
     return bool(r.eval(
         _CLAIM_LUA, 2, lock, heartbeat, task_id, LOCK_TTL, HB_TTL,
     ))
@@ -850,7 +850,7 @@ def run_camera_inference(self, camera_id: int, *, max_seconds: int = RUN_SECONDS
         if not claimed:
             log.warning(
                 "inference.run_camera camera=%s task=%s skipped: "
-                "reservation missing or owned by another task",
+                "reservation missing, already active, or owned by another task",
                 camera_id, task_id,
             )
             return

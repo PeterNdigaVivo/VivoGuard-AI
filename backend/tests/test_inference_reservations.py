@@ -23,7 +23,7 @@ class FakeRedis:
 
     def eval(self, script, _key_count, lock, heartbeat, task_id, *ttls):
         if script == inference._CLAIM_LUA:
-            if self.values.get(lock) != task_id:
+            if self.values.get(lock) != task_id or self.values.get(heartbeat) == task_id:
                 return 0
             self.ttls[lock] = int(ttls[0])
             self.values[heartbeat] = task_id
@@ -180,6 +180,56 @@ def test_only_reserved_task_can_claim_and_claim_shortens_active_lease():
     )
     assert r.ttls["lock"] == inference.LOCK_TTL
     assert r.values["hb"] == "current-task"
+
+
+def test_new_reservation_can_claim_over_an_old_tasks_heartbeat():
+    r = FakeRedis()
+    r.values.update({"lock": "new-task", "hb": "old-task"})
+    r.ttls["lock"] = inference.PENDING_LOCK_TTL
+
+    assert inference._claim_reserved_task(
+        r, lock="lock", heartbeat="hb", task_id="new-task",
+    )
+    assert r.values["hb"] == "new-task"
+    assert r.ttls["lock"] == inference.LOCK_TTL
+
+
+def test_duplicate_delivery_does_not_run_inference_or_refresh_active_lease(monkeypatch):
+    from app.ai import inference_worker
+
+    camera_id = 7
+    owner = "test-task"
+    redis = FakeRedis()
+    lock = inference.LOCK_KEY_FMT.format(camera_id=camera_id)
+    heartbeat = inference.HB_KEY_FMT.format(camera_id=camera_id)
+    redis.values[lock] = owner
+    redis.ttls[lock] = inference.PENDING_LOCK_TTL
+    monkeypatch.setattr(inference, "_redis", lambda: redis)
+    task = inference.run_camera_inference
+    snapshots = []
+
+    def analyze(*_args, **_kwargs):
+        if snapshots:
+            return None
+        redis.ttls[lock] -= 1
+        redis.ttls[heartbeat] -= 1
+        snapshots.append((redis.values.copy(), redis.ttls.copy()))
+        task.run(camera_id, max_seconds=30)
+        snapshots.append((redis.values.copy(), redis.ttls.copy()))
+        return None
+
+    run = MagicMock(side_effect=analyze)
+    monkeypatch.setattr(inference_worker, "run_for_camera", run)
+    task.push_request(id=owner)
+    try:
+        task.run(camera_id, max_seconds=30)
+    finally:
+        task.pop_request()
+
+    run.assert_called_once_with(camera_id, max_seconds=30)
+    assert snapshots[0] == snapshots[1]
+    assert lock not in redis.values
+    assert heartbeat not in redis.values
 
 
 def test_stale_task_cannot_release_newer_task_keys():
