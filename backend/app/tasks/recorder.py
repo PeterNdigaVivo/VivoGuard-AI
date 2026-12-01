@@ -38,6 +38,8 @@ import signal
 import subprocess
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from stat import S_ISREG
@@ -927,22 +929,29 @@ def _prune_expired_source_windows(
     return pruned
 
 
+@contextmanager
+def _recorder_job_lock(filename: str) -> Iterator[bool]:
+    """Try to own a recorder job for its full run on the shared mount."""
+    lock = FileLock(Path(settings.recordings_dir) / filename)
+    try:
+        lock.acquire(blocking=False)
+    except Timeout:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        lock.release()
+
+
 @celery_app.task(name="recorder.tick", ignore_result=True)
 def tick() -> None:
     """Every 60s: drive window start/stop/finalise off the EAT wall clock."""
     if not bool(getattr(settings, "recording_enabled", True)):
         return
-    # All recorder workers share this mount. The OS releases the lock if
-    # the tick process exits, and a slow tick retains it for its full run.
-    lock = FileLock(Path(settings.recordings_dir) / ".recorder-tick.lock")
-    try:
-        lock.acquire(blocking=False)
-    except Timeout:
-        return
-    try:
-        _run_tick(_redis())
-    finally:
-        lock.release()
+    with _recorder_job_lock(".recorder-tick.lock") as acquired:
+        if acquired:
+            _run_tick(_redis())
 
 
 def _run_tick(r) -> None:
@@ -1172,7 +1181,14 @@ def extract_pending_clips() -> None:
     Idempotent via the alert_clip_path guard."""
     if not bool(getattr(settings, "recording_enabled", True)):
         return
-    from datetime import timedelta
+    # Lock before selecting candidates and hold through their publication.
+    # A second extractor could otherwise overwrite a clip with a different hash.
+    with _recorder_job_lock(".recorder-clip-extractor.lock") as acquired:
+        if acquired:
+            _recover_pending_clips()
+
+
+def _recover_pending_clips() -> None:
     from app.database import SessionLocal
     from app.models import RecordingClip
     recovery_hours = int(getattr(settings, "recording_source_retention_hours", 8))

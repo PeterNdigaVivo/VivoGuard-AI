@@ -255,6 +255,7 @@ def test_clip_extractor_retries_one_distinct_overlapping_source(
         return clip.id == successful_source
 
     monkeypatch.setattr(recorder.settings, "recording_enabled", True)
+    monkeypatch.setattr(recorder.settings, "recordings_dir", str(tmp_path))
     monkeypatch.setattr("app.database.SessionLocal", lambda: nullcontext(object()))
     monkeypatch.setattr(recorder, "_alert_clips_root", lambda: tmp_path)
     monkeypatch.setattr(recorder, "_pending_alert_clip_rows", lambda *_args: rows)
@@ -298,6 +299,7 @@ def test_open_clip_falls_back_to_event_recording_after_entrance_failure(
     rows = [] if backfill else [(alert, event, own), (alert, event, unused)]
     pending = [(alert, event)] if backfill else []
     monkeypatch.setattr(recorder.settings, "recording_enabled", True)
+    monkeypatch.setattr(recorder.settings, "recordings_dir", str(tmp_path))
     monkeypatch.setattr("app.database.SessionLocal", lambda: nullcontext(db))
     monkeypatch.setattr(recorder, "_alert_clips_root", lambda: tmp_path)
     monkeypatch.setattr(recorder, "_pending_alert_clip_rows", lambda *_args: rows)
@@ -308,6 +310,39 @@ def test_open_clip_falls_back_to_event_recording_after_entrance_failure(
     recorder.extract_pending_clips.run()
 
     assert attempted == ([entrance.id] if entrance_succeeds else [entrance.id, own.id])
+
+
+def test_overlapping_extractor_skips_candidate_selection_without_blocking_tick(
+    monkeypatch, tmp_path,
+):
+    db = Mock()
+    open_session = Mock(side_effect=lambda: nullcontext(db))
+    tick = Mock()
+
+    def select_candidates(_db, _since):
+        recorder.extract_pending_clips.run()
+        recorder.tick.run()
+        return []
+
+    pending = Mock(side_effect=select_candidates)
+    monkeypatch.setattr(recorder.settings, "recording_enabled", True)
+    monkeypatch.setattr(recorder.settings, "recordings_dir", str(tmp_path))
+    monkeypatch.setattr("app.database.SessionLocal", open_session)
+    monkeypatch.setattr(recorder, "_pending_alert_clip_rows", pending)
+    monkeypatch.setattr(recorder, "_pending_open_close_clip_rows", lambda *_args: [])
+    monkeypatch.setattr(recorder, "_redis", Mock())
+    monkeypatch.setattr(recorder, "_run_tick", tick)
+
+    recorder.extract_pending_clips.run()
+
+    open_session.assert_called_once_with()
+    assert pending.call_count == 1
+    tick.assert_called_once()
+
+    pending.side_effect = None
+    pending.return_value = []
+    recorder.extract_pending_clips.run()
+    assert pending.call_count == 2
 
 
 @pytest.mark.parametrize(
