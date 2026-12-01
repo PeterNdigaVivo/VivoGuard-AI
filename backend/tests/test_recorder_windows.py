@@ -976,13 +976,14 @@ def test_repairs_proven_recorder_without_streamer_frame(
     (_at(0, 10), None),
     (_at(14), "20260821_0700"),
 ])
-def test_tick_limits_prior_window_proof_to_rollover(monkeypatch, now, proof_window):
+def test_tick_limits_prior_window_proof_to_rollover(monkeypatch, tmp_path, now, proof_window):
     current, _, _ = _current_window(now)
     broker = Mock()
     broker.get.return_value = current
     db = Mock()
     repair = Mock()
     monkeypatch.setattr(recorder.settings, "recording_enabled", True)
+    monkeypatch.setattr(recorder.settings, "recordings_dir", str(tmp_path))
     monkeypatch.setattr("app.database.SessionLocal", lambda: nullcontext(db))
     monkeypatch.setattr(recorder, "_redis", lambda: broker)
     monkeypatch.setattr(recorder, "_eat_now", lambda: now)
@@ -995,6 +996,42 @@ def test_tick_limits_prior_window_proof_to_rollover(monkeypatch, now, proof_wind
     repair.assert_called_once()
     assert repair.call_args.args[:3] == (db, broker, current)
     assert repair.call_args.kwargs == {"previous_window_id": proof_window}
+
+
+def test_overlapping_recorder_tick_skips_window_changes(monkeypatch, tmp_path):
+    broker = Mock()
+    connect = Mock(return_value=broker)
+    body = Mock(side_effect=lambda _broker: recorder.tick.run())
+    monkeypatch.setattr(recorder.settings, "recording_enabled", True)
+    monkeypatch.setattr(recorder.settings, "recordings_dir", str(tmp_path))
+    monkeypatch.setattr(recorder, "_redis", connect)
+    monkeypatch.setattr(recorder, "_run_tick", body)
+
+    recorder.tick.run()
+
+    connect.assert_called_once_with()
+    body.assert_called_once_with(broker)
+
+    body.side_effect = None
+    recorder.tick.run()
+    assert body.call_count == 2
+
+
+def test_recorder_tick_releases_lock_after_window_error(monkeypatch, tmp_path):
+    broker = Mock()
+    body = Mock(side_effect=RuntimeError("window error"))
+    monkeypatch.setattr(recorder.settings, "recording_enabled", True)
+    monkeypatch.setattr(recorder.settings, "recordings_dir", str(tmp_path))
+    monkeypatch.setattr(recorder, "_redis", lambda: broker)
+    monkeypatch.setattr(recorder, "_run_tick", body)
+
+    with pytest.raises(RuntimeError, match="window error"):
+        recorder.tick.run()
+
+    body.side_effect = None
+    recorder.tick.run()
+
+    assert body.call_count == 2
 
 
 def test_dead_recorder_row_ends_at_last_provable_file_write(tmp_path) -> None:

@@ -45,6 +45,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import redis
+from filelock import FileLock, Timeout
 from sqlalchemy import or_
 
 from app.config import settings
@@ -931,8 +932,22 @@ def tick() -> None:
     """Every 60s: drive window start/stop/finalise off the EAT wall clock."""
     if not bool(getattr(settings, "recording_enabled", True)):
         return
+    # All recorder workers share this mount. The OS releases the lock if
+    # the tick process exits, and a slow tick retains it for its full run.
+    lock = FileLock(Path(settings.recordings_dir) / ".recorder-tick.lock")
+    try:
+        lock.acquire(blocking=False)
+    except Timeout:
+        return
+    try:
+        _run_tick(_redis())
+    finally:
+        lock.release()
+
+
+def _run_tick(r) -> None:
     from app.database import SessionLocal
-    r = _redis()
+
     now_eat = _eat_now()
     win = _current_window(now_eat)
     prev = r.get(_CURRENT_WINDOW_KEY)
