@@ -841,6 +841,32 @@ def test_repair_waits_only_for_recent_live_recorder_startup(
         assert not redis.locks
 
 
+def test_repair_preserves_recorder_that_resumes_writing_before_stop(monkeypatch):
+    redis = _RepairRedis()
+    key = "vg:recording:pid:2"
+    original = redis.values[key]
+    camera = SimpleNamespace(id=2, store_id=1)
+    monkeypatch.setattr(recorder, "_key_cameras", lambda _db: [camera])
+    monkeypatch.setattr(recorder, "_pid_is_ffmpeg", lambda *_args, **_kwargs: True)
+    output_is_fresh = Mock(side_effect=[False, True])
+    monkeypatch.setattr(recorder, "_recording_output_has_data", output_is_fresh)
+    monkeypatch.setattr(recorder, "_close_dead_recording_attempts", Mock())
+    close = Mock()
+    start = Mock()
+    signal_process = Mock(side_effect=PermissionError("synthetic signal failure"))
+    monkeypatch.setattr(recorder, "_close_stale_camera_recordings", close)
+    monkeypatch.setattr(recorder, "_start_camera", start)
+    monkeypatch.setattr(recorder.os, "kill", signal_process)
+
+    assert _repair_missing_recordings(Mock(), redis, "current", 600) == 0
+
+    assert output_is_fresh.call_count == 2
+    assert redis.values[key] == original
+    signal_process.assert_not_called()
+    close.assert_not_called()
+    start.assert_not_called()
+
+
 @pytest.mark.parametrize("failure", [PermissionError("private diagnostic"), None])
 def test_repair_keeps_tracking_when_source_remains_alive(monkeypatch, caplog, failure):
     redis = _RepairRedis()

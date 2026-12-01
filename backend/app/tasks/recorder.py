@@ -598,6 +598,9 @@ def _stop_tracked_camera_recorder(r, camera_id: int) -> bool:
         if path is None:
             # Keep unverified legacy tracking until the source exits or rollover.
             return False
+        # The source may have resumed writing since the fleet coverage scan.
+        if _recording_output_has_data(path):
+            return False
         try:
             os.kill(pid, signal.SIGTERM)
             time.sleep(0.5)
