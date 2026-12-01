@@ -163,7 +163,9 @@ def test_cross_camera_evidence_requires_same_store_entrance(tmp_path):
     assert _clip_source_matches_event(db, event, valid) is False
 
 
-@pytest.mark.parametrize("unusable_source", ["missing_path", "empty_path", "known_empty"])
+@pytest.mark.parametrize("unusable_source", [
+    "missing_path", "empty_path", "known_empty", "legacy_empty", "missing_file",
+])
 def test_pending_clip_batch_excludes_completed_work_and_unusable_sources(tmp_path, unusable_source):
     db = _session()
     camera = Camera(
@@ -182,15 +184,24 @@ def test_pending_clip_batch_excludes_completed_work_and_unusable_sources(tmp_pat
     empty_file = tmp_path / "empty.mp4"
     empty_file.touch()
     unusable_path = {
-        "missing_path": None, "empty_path": "", "known_empty": str(empty_file),
+        "missing_path": None,
+        "empty_path": "",
+        "known_empty": str(empty_file),
+        "legacy_empty": str(empty_file),
+        "missing_file": str(tmp_path / "missing.mp4"),
     }[unusable_source]
-    unusable = RecordingClip(
-        camera_id=camera.id, window_id="unusable", file_path=unusable_path,
-        started_at=now - timedelta(minutes=30),
-        ended_at=now + timedelta(minutes=1), status="completed",
-        file_size_mb=0 if unusable_source == "known_empty" else None,
+    # Legacy candidate rows span more than one database fetch batch.
+    failures = 105 if unusable_source in {"legacy_empty", "missing_file"} else 1
+    db.add(recording)
+    db.add_all(
+        RecordingClip(
+            camera_id=camera.id, window_id=f"unusable-{index}", file_path=unusable_path,
+            started_at=now - timedelta(minutes=30),
+            ended_at=now + timedelta(minutes=1), status="completed",
+            file_size_mb=0 if unusable_source == "known_empty" else None,
+        )
+        for index in range(failures)
     )
-    db.add_all([recording, unusable])
     completed_event = DetectionEvent(
         camera_id=camera.id, detection_type="intrusion", confidence=0.9,
         bbox_json=[0, 0, 1, 1], timestamp=now,

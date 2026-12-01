@@ -40,6 +40,7 @@ import time
 from collections.abc import Collection, Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 from stat import S_ISREG
 from tempfile import TemporaryDirectory
@@ -1166,31 +1167,28 @@ def _alert_clip_retention_expired(cutoff: datetime):
 
 
 def _pending_alert_clip_rows(db, since: datetime, *, limit: int = 1000):
-    """Return bounded clip candidates without letting completed work starve it.
-
-    The extractor previously applied its row limit before discarding alerts
-    that already had ``extra.alert_clip_path``.  On a busy fleet, recent
-    completed alerts and overlapping recording windows could fill the whole
-    batch, leaving an older evidence gap untried until its source recording
-    expired.  Filter completed work in SQL and process the oldest missing
-    evidence first so every eligible alert makes forward progress.
-    """
+    """Fill a bounded, oldest-first batch with sources that cover their events."""
     from app.models import Alert, DetectionEvent, RecordingClip
 
-    return (db.query(Alert, DetectionEvent, RecordingClip)
-              .join(DetectionEvent, DetectionEvent.id == Alert.event_id)
-              .join(RecordingClip,
-                    RecordingClip.camera_id == DetectionEvent.camera_id)
-              .filter(
-                  Alert.created_at >= since,
-                  _source_recording_at(DetectionEvent.timestamp),
-                  _missing_alert_clip_path(),
-                  ~_alert_clip_retention_expired(_alert_clip_retention_cutoff()),
-              )
-              .order_by(Alert.created_at.asc(),
-                        RecordingClip.started_at.desc())
-              .limit(limit)
-              .all())
+    candidates = (
+        select(Alert, DetectionEvent, RecordingClip)
+        .select_from(Alert)
+        .join(DetectionEvent, DetectionEvent.id == Alert.event_id)
+        .join(RecordingClip, RecordingClip.camera_id == DetectionEvent.camera_id)
+        .where(
+            Alert.created_at >= since,
+            _source_recording_at(DetectionEvent.timestamp),
+            _missing_alert_clip_path(),
+            ~_alert_clip_retention_expired(_alert_clip_retention_cutoff()),
+        )
+        .order_by(Alert.created_at, Alert.id, RecordingClip.started_at.desc(), RecordingClip.id.desc())
+        .execution_options(yield_per=100)
+    )
+    # Legacy rows may have no stored size, and files can disappear after
+    # finalization. Close the cursor before extraction commits any changes.
+    with closing(db.execute(candidates)) as rows:
+        eligible = (row for row in rows if _recording_covers_event(row[2], row[1].timestamp))
+        return list(islice(eligible, limit))
 
 
 def _pending_open_close_clip_rows(db, since: datetime, *, limit: int = 200):
