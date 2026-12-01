@@ -183,7 +183,8 @@ def test_window_start_continues_when_one_store_output_path_is_blocked(
     output = Path(spawn.call_args.args[0][-1])
     assert output.parent == tmp_path / "window" / "4"
     assert output.name.startswith("8_")
-    watcher.assert_called_once_with(proc, 8, redis)
+    tracked_attempt = redis.set.call_args_list[1].args[1]
+    watcher.assert_called_once_with(proc, 8, redis, tracked_attempt)
     assert db.add.call_args.args[0].camera_id == 8
     db.commit.assert_called_once_with()
     assert redis.set.call_args_list[0].args == (
@@ -234,11 +235,14 @@ def test_recorder_watcher_reports_einval_without_persisting_stderr(caplog):
         communicate=lambda: (b"", b"rtsp://operator:example-secret@camera.invalid/"),
     )
 
-    _watch_recorder_exit(proc, camera_id=7, r=redis)
+    _watch_recorder_exit(proc, camera_id=7, r=redis, tracking="attempt")
 
-    redis.set.assert_called_once_with(
-        "vg:recording:failure:7", "ffmpeg_einval", ex=24 * 3600,
+    redis.eval.assert_called_once_with(
+        recorder._RECORD_CURRENT_EXIT_LUA, 2,
+        "vg:recording:pid:7", "vg:recording:failure:7",
+        "attempt", "ffmpeg_einval", 24 * 3600,
     )
+    redis.set.assert_not_called()
     assert "reason=ffmpeg_einval" in caplog.text
     assert "example-secret" not in caplog.text
     assert "camera.invalid" not in caplog.text
@@ -261,29 +265,37 @@ def test_ffmpeg_exit_log_never_exposes_rtsp_credentials(caplog) -> None:
     assert "camera.internal" not in caplog.text
 
 
-def test_ffmpeg_exit_persists_only_safe_failure_category() -> None:
-    writes = []
+@pytest.mark.parametrize("replacement", [False, True])
+def test_ffmpeg_exit_only_updates_failure_for_current_attempt(replacement) -> None:
+    old_tracking = '{"pid":42,"path":"old.mp4"}'
+    new_tracking = '{"pid":42,"path":"new.mp4"}'
+    pid_key = "vg:recording:pid:7"
+    failure_key = "vg:recording:failure:7"
+    values = {pid_key: old_tracking}
 
-    class _Redis:
-        def set(self, key, value, **kwargs):
-            writes.append((key, value, kwargs))
+    def finish():
+        if replacement:
+            values[pid_key] = new_tracking
+            values[failure_key] = "connection_limit"
+        return b"", b"rtsp://operator:super-secret@camera.internal failed: 401 Unauthorized"
 
-    proc = SimpleNamespace(
-        returncode=1,
-        communicate=lambda: (
-            b"",
-            b"rtsp://operator:super-secret@camera.internal failed: "
-            b"401 Unauthorized",
-        ),
-    )
+    def eval_script(script, numkeys, attempt_key, reason_key, tracking, reason, ttl):
+        assert script == recorder._RECORD_CURRENT_EXIT_LUA
+        assert numkeys == 2
+        assert ttl == 24 * 3600
+        if values.get(attempt_key) != tracking:
+            return 0
+        values[reason_key] = reason
+        return 1
 
-    _watch_recorder_exit(proc, camera_id=7, r=_Redis())
+    redis = Mock()
+    redis.eval.side_effect = eval_script
+    proc = SimpleNamespace(returncode=1, communicate=finish)
 
-    assert writes == [(
-        "vg:recording:failure:7",
-        "authentication_failed",
-        {"ex": 24 * 3600},
-    )]
+    _watch_recorder_exit(proc, camera_id=7, r=redis, tracking=old_tracking)
+
+    assert values[failure_key] == ("connection_limit" if replacement else "authentication_failed")
+    redis.set.assert_not_called()
 
 
 def test_owned_recorder_pid_discovery_excludes_alert_extractors(

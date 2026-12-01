@@ -70,6 +70,13 @@ _CURRENT_WINDOW_KEY = "vg:recording:current_window"
 _HEALTH_KEY = "vg:recording:health"
 _FAILURE_KEY_FMT = "vg:recording:failure:{cam}"
 _FAILURE_TTL_SECONDS = 24 * 3600
+_RECORD_CURRENT_EXIT_LUA = """
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+    return 0
+end
+redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+return 1
+"""
 _PROVEN_TTL_SECONDS = 24 * 3600
 _ROLLOVER_PROOF_GRACE_SECONDS = 10 * 60
 _RECORDER_FAILURE_REASONS = {
@@ -205,16 +212,25 @@ def _classify_ffmpeg_exit(stderr: bytes, *, returncode: int | None = None) -> st
     return "unclassified"
 
 
-def _record_failure_reason(r, camera_id: int, reason: str) -> None:
+def _record_failure_reason(
+    r, camera_id: int, reason: str, *, tracking: str | None = None,
+) -> None:
+    key = _FAILURE_KEY_FMT.format(cam=camera_id)
     try:
-        r.set(
-            _FAILURE_KEY_FMT.format(cam=camera_id), reason, ex=_FAILURE_TTL_SECONDS,
-        )
+        if tracking is None:
+            r.set(key, reason, ex=_FAILURE_TTL_SECONDS)
+        else:
+            r.eval(
+                _RECORD_CURRENT_EXIT_LUA, 2, _PID_KEY_FMT.format(cam=camera_id), key,
+                tracking, reason, _FAILURE_TTL_SECONDS,
+            )
     except Exception:
         log.warning("recorder: could not persist failure reason cam=%s", camera_id)
 
 
-def _watch_recorder_exit(proc: subprocess.Popen, camera_id: int, r=None) -> None:
+def _watch_recorder_exit(
+    proc: subprocess.Popen, camera_id: int, r=None, tracking: str | None = None,
+) -> None:
     """Reap a recorder child and emit only credential-safe diagnostics."""
     try:
         _, stderr = proc.communicate()
@@ -223,18 +239,21 @@ def _watch_recorder_exit(proc: subprocess.Popen, camera_id: int, r=None) -> None
         return
     if proc.returncode and proc.returncode > 0:
         reason = _classify_ffmpeg_exit(stderr or b"", returncode=proc.returncode)
-        if r is not None:
-            _record_failure_reason(r, camera_id, reason)
+        if r is not None and tracking is not None:
+            # The reaper may finish after repair or rollover registered a new attempt.
+            _record_failure_reason(r, camera_id, reason, tracking=tracking)
         log.warning(
             "recorder: ffmpeg exited cam=%s code=%s reason=%s",
             camera_id, proc.returncode, reason,
         )
 
 
-def _start_exit_watcher(proc: subprocess.Popen, camera_id: int, r) -> None:
+def _start_exit_watcher(
+    proc: subprocess.Popen, camera_id: int, r, tracking: str | None = None,
+) -> None:
     threading.Thread(
         target=_watch_recorder_exit,
-        args=(proc, camera_id, r),
+        args=(proc, camera_id, r, tracking),
         daemon=True,
         name=f"recorder-reaper-{camera_id}",
     ).start()
@@ -276,14 +295,13 @@ def _start_camera(db, r, cam, window_id: str, seconds: int) -> bool:
     except Exception as e:
         log.warning("recorder: ffmpeg spawn failed cam=%s: %s", cam.id, e)
         return False
+    tracking = json.dumps({
+        "pid": proc.pid, "window_id": window_id, "path": str(out_path),
+        "started_at": started_at.timestamp(),
+    })
     try:
         registered = r.set(
-            _PID_KEY_FMT.format(cam=cam.id),
-            json.dumps({
-                "pid": proc.pid, "window_id": window_id, "path": str(out_path),
-                "started_at": started_at.timestamp(),
-            }),
-            ex=_tracking_ttl(seconds),
+            _PID_KEY_FMT.format(cam=cam.id), tracking, ex=_tracking_ttl(seconds),
         )
     except Exception:
         registered = False
@@ -303,7 +321,7 @@ def _start_camera(db, r, cam, window_id: str, seconds: int) -> bool:
         r.delete(_FAILURE_KEY_FMT.format(cam=cam.id))
     except Exception:
         log.exception("recorder: could not clear failure reason cam=%s", cam.id)
-    _start_exit_watcher(proc, cam.id, r)
+    _start_exit_watcher(proc, cam.id, r, tracking)
     db.add(RecordingClip(camera_id=cam.id, store_id=cam.store_id,
                          window_id=window_id, file_path=str(out_path),
                          started_at=started_at, status="recording"))
