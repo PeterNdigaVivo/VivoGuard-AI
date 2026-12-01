@@ -29,7 +29,6 @@ RTSP URLs contain decrypted camera passwords — they are NEVER logged.
 from __future__ import annotations
 
 import errno
-import hashlib
 import json
 import logging
 import os
@@ -52,7 +51,9 @@ from sqlalchemy import and_, or_, select
 
 from app.config import settings
 from app.tasks.celery_app import celery_app
-from app.utils.evidence_files import encoded_video_duration_seconds, resolve_alert_clip_path
+from app.utils.evidence_files import (
+    encoded_video_duration_seconds, evidence_sha256, resolve_alert_clip_path,
+)
 from app.utils.network import normalize_rtsp_transport
 
 log = logging.getLogger(__name__)
@@ -422,14 +423,6 @@ def _recording_covers_event(clip, event_ts: datetime) -> bool:
     # Fragmented MP4 writes may update in chunks. Two minutes tolerates a
     # slow share while rejecting a recorder that stopped before the event.
     return info.st_mtime >= event_utc.timestamp() - 120
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _clip_source_matches_event(db, ev, clip) -> bool:
@@ -1102,7 +1095,7 @@ def _extract_one(db, alert, ev, clip, ev_ts) -> bool:
             # post-event footage can be encoded. Allow one second for rounding.
             if clip.ended_at is None and video_duration + 1 < post_window_duration:
                 return False
-            digest = _sha256_file(staged)
+            digest = evidence_sha256(staged)
             staged.replace(out)
     except (OSError, subprocess.SubprocessError) as exc:
         log.warning("recorder: clip extract failed alert=%s: %s", alert.id, type(exc).__name__)

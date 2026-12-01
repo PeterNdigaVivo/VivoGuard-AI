@@ -1,8 +1,18 @@
 """Shared checks for local evidence files."""
+import hashlib
 import math
 import subprocess
 from pathlib import Path
 from stat import S_ISREG
+
+
+def evidence_sha256(path: Path) -> str:
+    """Hash local evidence using bounded reads."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def evidence_file_available(path: object) -> bool:

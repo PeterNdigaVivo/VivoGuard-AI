@@ -426,7 +426,7 @@ def test_extraction_publishes_only_usable_hashed_video(monkeypatch, tmp_path, sc
     monkeypatch.setattr(recorder.settings, "incident_foundations_enabled", False)
     monkeypatch.setattr(recorder.subprocess, "run", encode)
     if scenario == "checksum":
-        monkeypatch.setattr(recorder, "_sha256_file", fail_checksum)
+        monkeypatch.setattr(recorder, "evidence_sha256", fail_checksum)
 
     db = Mock()
     should_publish = scenario in {"complete", "active_ready"}

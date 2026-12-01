@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 
 import pytest
 from fastapi import HTTPException
@@ -164,6 +165,33 @@ def test_alert_feed_and_playback_agree_on_clip_availability(db, tmp_path, monkey
         with pytest.raises(HTTPException) as exc:
             alert_clip(alert.id, db=db, _u=None)
         assert exc.value.status_code == 404
+
+def test_alert_playback_checks_the_recorded_clip_digest(db, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
+    camera = _camera(db)
+    alert, event = _alert(db, camera, age_minutes=10)
+    directory = tmp_path / "alert_clips"
+    directory.mkdir()
+    clip = directory / f"{alert.id}.mp4"
+    original = b"original footage"
+    replacement = b"modified footage"
+    assert len(original) == len(replacement)
+    clip.write_bytes(original)
+    event.extra = {
+        "alert_clip_path": str(clip),
+        "alert_clip_sha256": sha256(original).hexdigest(),
+    }
+
+    response = alert_clip(alert.id, db=db, _u=None)
+
+    assert response.path == str(clip.resolve())
+    assert response.headers["accept-ranges"] == "bytes"
+
+    clip.write_bytes(replacement)
+    with pytest.raises(HTTPException) as exc:
+        alert_clip(alert.id, db=db, _u=None)
+    assert exc.value.status_code == 404
+
 
 def test_operational_summary_separates_quarantined_evidence(db):
     cam = _camera(db)

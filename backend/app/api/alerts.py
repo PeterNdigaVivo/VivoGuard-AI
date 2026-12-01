@@ -22,7 +22,7 @@ from app.database import get_db
 from app.deps import get_current_user, require_role
 from app.models import Alert, Camera, DetectionEvent, User, Zone
 from app.schemas.alert import AlertActionOut, AlertNoteIn, AlertOut
-from app.utils.evidence_files import alert_clip_file, alert_snapshot_file
+from app.utils.evidence_files import alert_clip_file, alert_snapshot_file, evidence_sha256
 
 router = APIRouter(prefix="/alerts", tags=["alerts"])
 
@@ -1681,11 +1681,25 @@ def alert_clip(alert_id: int, db: Session = Depends(get_db),
     if not a:
         raise HTTPException(404, "alert not found")
     ev = db.get(DetectionEvent, a.event_id)
-    stored_path = (ev.extra or {}).get("alert_clip_path") if ev else None
+    extra = (ev.extra or {}) if ev else {}
     path = alert_clip_file(
-        stored_path, alert_id=a.id, recordings_dir=settings.recordings_dir,
+        extra.get("alert_clip_path"), alert_id=a.id, recordings_dir=settings.recordings_dir,
     )
     if path is None:
         raise HTTPException(404, "clip not available")
+
+    expected_digest = extra.get("alert_clip_sha256")
+    if expected_digest is not None:
+        try:
+            verified = (
+                isinstance(expected_digest, str)
+                and len(expected_digest) == 64
+                and evidence_sha256(path) == expected_digest.lower()
+            )
+        except OSError:
+            verified = False
+        if not verified:
+            raise HTTPException(404, "clip not available")
+
     return FileResponse(str(path), media_type="video/mp4",
                         filename=f"alert_{alert_id}.mp4")
