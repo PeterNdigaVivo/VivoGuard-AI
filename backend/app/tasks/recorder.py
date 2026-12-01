@@ -32,6 +32,7 @@ import errno
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -42,7 +43,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
-from stat import S_ISREG
+from stat import S_ISDIR, S_ISREG
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -778,21 +779,35 @@ def _stop_all(r) -> None:
 def _delete_window(db, window_id: str) -> bool:
     """Delete a completed window's directory + mark its rows deleted."""
     from app.models import RecordingClip
-    d = _clips_root() / window_id
+    if re.fullmatch(r"[0-9]{8}_[0-9]{4}", window_id) is None:
+        log.warning("recorder: rejected invalid source window ID during removal")
+        return False
+
     freed = 0
     try:
+        source_root = _clips_root()
+        root = source_root.parent.resolve() / source_root.name
+        if not S_ISDIR(root.lstat().st_mode) or root.resolve(strict=True) != root:
+            log.warning("recorder: source root is not an owned directory")
+            return False
+        directory = root / window_id
         try:
-            d.lstat()
+            entry = directory.lstat()
         except FileNotFoundError:
+            # An already-absent window is safe to reconcile after its root
+            # has been verified. A missing root can indicate unavailable storage.
             pass
         else:
-            for f in d.rglob("*"):
+            if not S_ISDIR(entry.st_mode) or directory.resolve(strict=True) != directory:
+                log.warning("recorder: source window is not an owned directory")
+                return False
+            for file in directory.rglob("*"):
                 try:
-                    freed += f.stat().st_size
+                    freed += file.stat().st_size
                 except OSError:
                     pass
-            shutil.rmtree(d)
-    except OSError:
+            shutil.rmtree(directory)
+    except (OSError, RuntimeError):
         log.warning("recorder: source window removal failed; it will be retried")
         return False
     # The retained row describes when footage existed, even after it is pruned.

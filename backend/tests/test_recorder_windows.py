@@ -1146,8 +1146,8 @@ def test_prune_source_window_only_after_retention(tmp_path, monkeypatch) -> None
     monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
     db = _session()
     now = datetime(2026, 8, 25, 9, 0, tzinfo=timezone.utc)
-    recent = tmp_path / "clips" / "recent" / "1" / "1.mp4"
-    expired = tmp_path / "clips" / "expired" / "1" / "2.mp4"
+    recent = tmp_path / "clips" / "20260824_2000" / "1" / "1.mp4"
+    expired = tmp_path / "clips" / "20260824_1400" / "1" / "2.mp4"
     recent.parent.mkdir(parents=True)
     expired.parent.mkdir(parents=True)
     recent.write_bytes(b"recent")
@@ -1155,11 +1155,11 @@ def test_prune_source_window_only_after_retention(tmp_path, monkeypatch) -> None
     expired_end = now - timedelta(hours=13)
     db.add_all([
         RecordingClip(
-            camera_id=1, window_id="recent", file_path=str(recent),
+            camera_id=1, window_id="20260824_2000", file_path=str(recent),
             status="completed", ended_at=now - timedelta(hours=11),
         ),
         RecordingClip(
-            camera_id=2, window_id="expired", file_path=str(expired),
+            camera_id=2, window_id="20260824_1400", file_path=str(expired),
             status="completed", started_at=expired_end - timedelta(hours=1),
             ended_at=expired_end,
         ),
@@ -1171,13 +1171,13 @@ def test_prune_source_window_only_after_retention(tmp_path, monkeypatch) -> None
     ) == 1
 
     rows = {row.window_id: row for row in db.query(RecordingClip).all()}
-    assert rows["recent"].status == "completed"
-    assert rows["recent"].file_path == str(recent)
+    assert rows["20260824_2000"].status == "completed"
+    assert rows["20260824_2000"].file_path == str(recent)
     assert recent.exists()
-    assert rows["expired"].status == "deleted"
-    assert rows["expired"].file_path is None
+    assert rows["20260824_1400"].status == "deleted"
+    assert rows["20260824_1400"].file_path is None
     assert not expired.exists()
-    assert _as_utc_for_test(rows["expired"].ended_at) == expired_end
+    assert _as_utc_for_test(rows["20260824_1400"].ended_at) == expired_end
 
     event = DetectionEvent(camera_id=2, detection_type="intrusion")
     event.timestamp = expired_end - timedelta(minutes=1)
@@ -1186,18 +1186,92 @@ def test_prune_source_window_only_after_retention(tmp_path, monkeypatch) -> None
     assert clip_eligibility(db, event) == (False, "no_recording_coverage")
 
 
+@pytest.mark.parametrize("entry", [
+    "parent", "absolute", "non_window_name", "missing_root", "regular_file", "window_alias", "root_alias",
+])
+def test_source_window_cleanup_rejects_unowned_targets(tmp_path, monkeypatch, caplog, entry):
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
+    now = datetime(2026, 8, 25, 9, 0, tzinfo=timezone.utc)
+    root = tmp_path / "clips"
+    protected = tmp_path / "unrelated"
+    protected.mkdir()
+    evidence = protected / "evidence.mp4"
+    evidence.write_bytes(b"preserve evidence")
+    window_id = {
+        "parent": "../unrelated",
+        "absolute": str(protected),
+        "non_window_name": "unrelated",
+    }.get(entry, "20260824_1400")
+    if entry not in {"missing_root", "root_alias"}:
+        root.mkdir()
+    if entry == "non_window_name":
+        (root / window_id).mkdir()
+    elif entry == "regular_file":
+        (root / window_id).write_bytes(b"preserve unexpected entry")
+    elif entry in {"window_alias", "root_alias"}:
+        alias = root if entry == "root_alias" else root / window_id
+        try:
+            alias.symlink_to(protected, target_is_directory=True)
+        except OSError as exc:
+            if os.name != "nt" or exc.winerror != 1314:
+                raise
+            pytest.skip("Creating a directory symlink requires Windows developer mode")
+
+    remove = Mock()
+    monkeypatch.setattr(recorder.shutil, "rmtree", remove)
+    with _session() as db:
+        clip = RecordingClip(
+            camera_id=1, window_id=window_id, file_path=str(evidence),
+            started_at=now - timedelta(hours=14), ended_at=now - timedelta(hours=13),
+            status="completed",
+        )
+        db.add(clip)
+        db.commit()
+
+        assert _prune_expired_source_windows(db, now=now, retention_hours=12) == 0
+        db.refresh(clip)
+        assert clip.status == "completed"
+        assert clip.file_path == str(evidence)
+    remove.assert_not_called()
+    assert evidence.read_bytes() == b"preserve evidence"
+    assert str(protected) not in caplog.text
+
+
+def test_source_window_cleanup_reconciles_an_absent_window_when_root_is_accessible(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
+    root = tmp_path / "clips"
+    root.mkdir()
+    now = datetime(2026, 8, 25, 9, 0, tzinfo=timezone.utc)
+    with _session() as db:
+        clip = RecordingClip(
+            camera_id=1, window_id="20260824_1400",
+            file_path=str(root / "20260824_1400" / "camera.mp4"),
+            started_at=now - timedelta(hours=14), ended_at=now - timedelta(hours=13),
+            status="completed",
+        )
+        db.add(clip)
+        db.commit()
+
+        assert _prune_expired_source_windows(db, now=now, retention_hours=12) == 1
+        db.refresh(clip)
+        assert clip.status == "deleted"
+        assert clip.file_path is None
+
+
 def test_source_window_cleanup_retries_a_failed_removal(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
     now = datetime(2026, 8, 25, 9, 0, tzinfo=timezone.utc)
     ended = now - timedelta(hours=13)
-    window = tmp_path / "clips" / "expired"
+    window = tmp_path / "clips" / "20260824_1400"
     window.mkdir(parents=True)
     source = window / "camera.mp4"
     source.write_bytes(b"test recording")
 
     with _session() as db:
         clip = RecordingClip(
-            camera_id=1, window_id="expired", file_path=str(source),
+            camera_id=1, window_id="20260824_1400", file_path=str(source),
             started_at=ended - timedelta(hours=1), ended_at=ended, status="completed",
         )
         db.add(clip)
@@ -1233,16 +1307,16 @@ def test_prune_does_not_delete_window_shared_with_active_recorder(
     monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
     db = _session()
     now = datetime(2026, 8, 25, 9, 0, tzinfo=timezone.utc)
-    source = tmp_path / "clips" / "shared" / "1" / "1.mp4"
+    source = tmp_path / "clips" / "20260824_0700" / "1" / "1.mp4"
     source.parent.mkdir(parents=True)
     source.write_bytes(b"active")
     db.add_all([
         RecordingClip(
-            camera_id=1, window_id="shared", file_path=str(source),
+            camera_id=1, window_id="20260824_0700", file_path=str(source),
             status="completed", ended_at=now - timedelta(hours=13),
         ),
         RecordingClip(
-            camera_id=2, window_id="shared", file_path=str(source),
+            camera_id=2, window_id="20260824_0700", file_path=str(source),
             status="recording",
         ),
     ])
