@@ -1099,7 +1099,10 @@ def _as_utc_for_test(value: datetime) -> datetime:
 
 @pytest.mark.parametrize(
     ("storage", "write_offset", "end_offset"),
-    [("media", -20, -20), ("media", 1, 0), ("empty", -20, -60), ("missing", -20, -60)],
+    [
+        ("media", -20, -20), ("media", 1, 0), ("empty", -20, -60),
+        ("directory", -20, -60), ("missing", -20, -60),
+    ],
 )
 def test_close_window_bounds_each_source_to_its_last_write(
     tmp_path, monkeypatch, storage, write_offset, end_offset,
@@ -1110,7 +1113,9 @@ def test_close_window_bounds_each_source_to_its_last_write(
     started = ended - timedelta(minutes=60)
     source = tmp_path / "clips" / "20260824_1400" / "1" / "7.mp4"
     source.parent.mkdir(parents=True)
-    if storage != "missing":
+    if storage == "directory":
+        source.mkdir()
+    elif storage != "missing":
         source.write_bytes(b"recoverable incident source" if storage == "media" else b"")
         last_write = (ended + timedelta(minutes=write_offset)).timestamp()
         os.utime(source, (last_write, last_write))
@@ -1128,6 +1133,13 @@ def test_close_window_bounds_each_source_to_its_last_write(
     assert clip.file_path == str(source)
     assert source.exists() == (storage != "missing")
     assert _as_utc_for_test(clip.ended_at) == ended + timedelta(minutes=end_offset)
+    expected_size = {
+        "media": len(b"recoverable incident source") / 1024**2,
+        "empty": 0.0,
+        "directory": 0.0,
+        "missing": None,
+    }
+    assert clip.file_size_mb == expected_size[storage]
 
 
 def test_prune_source_window_only_after_retention(tmp_path, monkeypatch) -> None:

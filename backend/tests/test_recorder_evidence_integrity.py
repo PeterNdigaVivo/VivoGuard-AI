@@ -163,8 +163,8 @@ def test_cross_camera_evidence_requires_same_store_entrance(tmp_path):
     assert _clip_source_matches_event(db, event, valid) is False
 
 
-@pytest.mark.parametrize("unusable_path", [None, ""])
-def test_pending_clip_batch_excludes_completed_work_and_pathless_rows(tmp_path, unusable_path):
+@pytest.mark.parametrize("unusable_source", ["missing_path", "empty_path", "known_empty"])
+def test_pending_clip_batch_excludes_completed_work_and_unusable_sources(tmp_path, unusable_source):
     db = _session()
     camera = Camera(
         name="Busy Camera", brand="generic", connection_type="lan_rtsp",
@@ -179,11 +179,18 @@ def test_pending_clip_batch_excludes_completed_work_and_pathless_rows(tmp_path, 
         started_at=now - timedelta(hours=1),
         ended_at=now + timedelta(hours=1), status="completed",
     )
-    pathless = RecordingClip(
-        camera_id=camera.id, window_id="pathless", file_path=unusable_path,
-        started_at=now - timedelta(minutes=30), ended_at=None, status="recording",
+    empty_file = tmp_path / "empty.mp4"
+    empty_file.touch()
+    unusable_path = {
+        "missing_path": None, "empty_path": "", "known_empty": str(empty_file),
+    }[unusable_source]
+    unusable = RecordingClip(
+        camera_id=camera.id, window_id="unusable", file_path=unusable_path,
+        started_at=now - timedelta(minutes=30),
+        ended_at=now + timedelta(minutes=1), status="completed",
+        file_size_mb=0 if unusable_source == "known_empty" else None,
     )
-    db.add_all([recording, pathless])
+    db.add_all([recording, unusable])
     completed_event = DetectionEvent(
         camera_id=camera.id, detection_type="intrusion", confidence=0.9,
         bbox_json=[0, 0, 1, 1], timestamp=now,

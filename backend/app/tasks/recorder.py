@@ -365,6 +365,9 @@ def _source_recording_at(event_timestamp):
         RecordingClip.status.in_(("recording", "completed")),
         RecordingClip.file_path.is_not(None),
         RecordingClip.file_path != "",
+        # Older rows and sources with a transient stat failure have unknown
+        # size and still need the existing filesystem verification.
+        or_(RecordingClip.file_size_mb.is_(None), RecordingClip.file_size_mb > 0),
         RecordingClip.started_at <= event_timestamp,
         or_(RecordingClip.ended_at.is_(None), RecordingClip.ended_at >= event_timestamp),
     )
@@ -802,24 +805,24 @@ def _delete_window(db, window_id: str) -> bool:
     return True
 
 
-def _recording_end_from_file(clip, *, closed_at: datetime) -> datetime:
+def _recording_metadata_from_file(clip, *, closed_at: datetime) -> tuple[datetime, float | None]:
     started = _as_utc(clip.started_at) if clip.started_at else closed_at
     if not clip.file_path:
-        return started
+        return started, None
     try:
         info = Path(clip.file_path).stat()
-        if S_ISREG(info.st_mode) and info.st_size > 0:
-            last_write = datetime.fromtimestamp(info.st_mtime, tz=timezone.utc)
-            return max(started, min(closed_at, last_write))
+        if not S_ISREG(info.st_mode) or info.st_size == 0:
+            return started, 0.0
+        last_write = datetime.fromtimestamp(info.st_mtime, tz=timezone.utc)
+        return max(started, min(closed_at, last_write)), info.st_size / 1024**2
     except (OSError, OverflowError, ValueError):
-        pass
-    return started
+        return started, None
 
 
 def _finalize_recording_rows(rows, *, closed_at: datetime) -> None:
     for clip in rows:
         clip.status = "completed"
-        clip.ended_at = _recording_end_from_file(clip, closed_at=closed_at)
+        clip.ended_at, clip.file_size_mb = _recording_metadata_from_file(clip, closed_at=closed_at)
 
 
 def _close_window(db, window_id: str, *, ended_at: datetime | None = None) -> int:
