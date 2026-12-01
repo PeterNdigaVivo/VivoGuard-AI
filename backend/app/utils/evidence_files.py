@@ -15,18 +15,26 @@ def evidence_file_available(path: object) -> bool:
     return S_ISREG(info.st_mode) and info.st_size > 0
 
 
-def alert_clip_file(
+def resolve_alert_clip_path(
     path: object, *, alert_id: int, recordings_dir: str,
 ) -> Path | None:
-    """Resolve the clip written by the recorder for this alert ID."""
+    """Match this alert's recorder path, even if the file is already gone."""
     if not isinstance(path, str) or not path:
         return None
     try:
         directory = (Path(recordings_dir) / "alert_clips").resolve()
-        resolved = Path(path).resolve(strict=True)
+        resolved = Path(path).resolve()
     except (OSError, ValueError, RuntimeError):
         return None
-    if resolved == directory / f"{alert_id}.mp4" and evidence_file_available(str(resolved)):
+    return resolved if resolved == directory / f"{alert_id}.mp4" else None
+
+
+def alert_clip_file(
+    path: object, *, alert_id: int, recordings_dir: str,
+) -> Path | None:
+    """Resolve the clip written by the recorder for this alert ID."""
+    resolved = resolve_alert_clip_path(path, alert_id=alert_id, recordings_dir=recordings_dir)
+    if resolved is not None and evidence_file_available(str(resolved)):
         return resolved
     return None
 

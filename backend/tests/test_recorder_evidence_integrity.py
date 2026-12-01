@@ -546,8 +546,8 @@ def test_alert_clip_pruning_protects_unresolved_and_escalated_evidence():
 
 
 def test_alert_clip_retention_retries_failed_file_removal(monkeypatch, tmp_path, caplog):
-    clip = tmp_path / "retention-fixture.mp4"
-    clip.write_bytes(b"test recording")
+    clip_directory = tmp_path / "alert_clips"
+    clip_directory.mkdir()
     with _session() as db:
         camera = Camera(
             name="Retention Camera", brand="generic", connection_type="lan_rtsp",
@@ -555,16 +555,21 @@ def test_alert_clip_retention_retries_failed_file_removal(monkeypatch, tmp_path,
         )
         db.add(camera); db.flush()
         old = datetime.now(timezone.utc) - timedelta(days=7)
-        evidence = {"alert_clip_path": str(clip), "alert_clip_source_camera_id": camera.id,
-                    "alert_clip_sha256": "a" * 64, "other": "retain"}
         event = DetectionEvent(
             camera_id=camera.id, detection_type="intrusion", confidence=0.9,
-            bbox_json=[0, 0, 1, 1], timestamp=old, extra=evidence,
+            bbox_json=[0, 0, 1, 1], timestamp=old,
         )
         db.add(event); db.flush()
-        db.add(Alert(event_id=event.id, status="resolved", created_at=old, resolved_at=old))
+        alert = Alert(event_id=event.id, status="resolved", created_at=old, resolved_at=old)
+        db.add(alert); db.flush()
+        clip = clip_directory / f"{alert.id}.mp4"
+        clip.write_bytes(b"test recording")
+        evidence = {"alert_clip_path": str(clip), "alert_clip_source_camera_id": camera.id,
+                    "alert_clip_sha256": "a" * 64, "other": "retain"}
+        event.extra = evidence
         db.commit()
         monkeypatch.setattr("app.database.SessionLocal", lambda: nullcontext(db))
+        monkeypatch.setattr(recorder.settings, "recordings_dir", str(tmp_path))
         monkeypatch.setattr(recorder.settings, "recording_alert_clip_retention_hours", 48)
         unlink = Path.unlink
 
@@ -589,3 +594,51 @@ def test_alert_clip_retention_retries_failed_file_removal(monkeypatch, tmp_path,
         db.refresh(event)
         assert not clip.exists()
         assert event.extra == {"other": "retain"}
+
+
+@pytest.mark.parametrize("storage", ["missing", "empty", "other_alert", "outside", "external_link"])
+def test_retention_only_clears_its_own_clip(monkeypatch, tmp_path, storage):
+    alert = SimpleNamespace(id=7)
+    directory = tmp_path / "alert_clips"
+    directory.mkdir()
+    clip = directory / "7.mp4"
+    protected = None
+    if storage == "empty":
+        clip.touch()
+    if storage == "other_alert":
+        protected = directory / "8.mp4"
+    elif storage in {"outside", "external_link"}:
+        protected = tmp_path / "7.mp4"
+    if protected is not None:
+        protected.write_bytes(b"protected evidence")
+        if storage == "external_link":
+            try:
+                clip.symlink_to(protected)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    pytest.skip("Windows denied symbolic-link creation")
+                raise
+        else:
+            clip = protected
+    evidence = {"alert_clip_path": str(clip), "alert_clip_sha256": "a" * 64, "other": "retain"}
+    event = SimpleNamespace(extra=evidence)
+    db = Mock()
+    sync = Mock()
+    monkeypatch.setattr(recorder.settings, "recordings_dir", str(tmp_path))
+    monkeypatch.setattr("app.database.SessionLocal", lambda: nullcontext(db))
+    monkeypatch.setattr("app.services.incident_foundations.sync_evidence_manifest", sync)
+    monkeypatch.setattr(recorder, "_prunable_alert_clip_rows", lambda *_args: [(alert, event)])
+
+    recorder.prune_alert_clips.run()
+
+    if protected is None:
+        assert not clip.exists()
+        assert event.extra == {"other": "retain"}
+        sync.assert_called_once_with(db, alert, event)
+        db.commit.assert_called_once_with()
+    else:
+        assert protected.read_bytes() == b"protected evidence"
+        assert clip.exists()
+        assert event.extra == evidence
+        sync.assert_not_called()
+        db.commit.assert_not_called()

@@ -52,7 +52,7 @@ from sqlalchemy import and_, or_, select
 
 from app.config import settings
 from app.tasks.celery_app import celery_app
-from app.utils.evidence_files import encoded_video_duration_seconds
+from app.utils.evidence_files import encoded_video_duration_seconds, resolve_alert_clip_path
 from app.utils.network import normalize_rtsp_transport
 
 log = logging.getLogger(__name__)
@@ -1306,13 +1306,19 @@ def prune_alert_clips() -> None:
     failed = 0
     with SessionLocal() as db:
         rows = _prunable_alert_clip_rows(db, cutoff)
-        for _alert, ev in rows:
-            p = (ev.extra or {}).get("alert_clip_path")
-            if not p:
+        for alert, ev in rows:
+            stored_path = (ev.extra or {}).get("alert_clip_path")
+            if not stored_path:
+                continue
+            path = resolve_alert_clip_path(
+                stored_path, alert_id=alert.id, recordings_dir=settings.recordings_dir,
+            )
+            if path is None:
+                failed += 1
                 continue
             try:
-                Path(p).unlink(missing_ok=True)
-            except (OSError, TypeError, ValueError):
+                path.unlink(missing_ok=True)
+            except OSError:
                 # Keep the retention reference so a later run can retry.
                 failed += 1
                 continue
@@ -1323,7 +1329,7 @@ def prune_alert_clips() -> None:
             }
             ev.extra = {k: v for k, v in (ev.extra or {}).items()
                         if k not in provenance_keys}
-            sync_evidence_manifest(db, _alert, ev)
+            sync_evidence_manifest(db, alert, ev)
             cleared += 1
         if cleared:
             db.commit()
