@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -60,8 +60,10 @@ def test_source_coverage_requires_nonempty_media(tmp_path, status):
     assert _recording_covers_event(clip, event_ts)
 
 
-@pytest.mark.parametrize("unusable", ["ended", "missing_path", "empty_path", "deleted"])
-def test_entrance_selection_filters_unusable_rows_before_limit(tmp_path, unusable):
+@pytest.mark.parametrize(
+    "unusable", ["ended", "missing_path", "empty_path", "deleted", "missing_file", "empty_file"],
+)
+def test_entrance_selection_reaches_valid_source_after_unusable_rows(tmp_path, unusable):
     db = _session()
     store = Store(name="Evidence Store", country="Kenya")
     db.add(store); db.flush()
@@ -83,7 +85,8 @@ def test_entrance_selection_filters_unusable_rows_before_limit(tmp_path, unusabl
     valid_path = tmp_path / "valid.mp4"
     unusable_path = tmp_path / "unusable.mp4"
     valid_path.write_bytes(b"valid")
-    unusable_path.write_bytes(b"unusable")
+    if unusable != "missing_file":
+        unusable_path.write_bytes(b"" if unusable == "empty_file" else b"unusable")
     valid = RecordingClip(
         camera_id=entrance.id, store_id=store.id, window_id="valid",
         file_path=str(valid_path), started_at=event_ts - timedelta(hours=1),
@@ -305,8 +308,9 @@ def test_open_clip_falls_back_to_event_recording_after_entrance_failure(
     for source in (entrance, own, unused):
         Path(source.file_path).write_bytes(b"synthetic source")
     db = Mock()
-    query = db.query.return_value.filter.return_value.order_by.return_value.limit.return_value
-    query.all.return_value = [own, unused]
+    candidates = MagicMock()
+    candidates.__iter__.return_value = [own, unused]
+    db.scalars.return_value = candidates
     attempted = []
 
     def extract(_db, _alert, _event, source, _timestamp):
@@ -327,6 +331,8 @@ def test_open_clip_falls_back_to_event_recording_after_entrance_failure(
     recorder.extract_pending_clips.run()
 
     assert attempted == ([entrance.id] if entrance_succeeds else [entrance.id, own.id])
+    if backfill and not entrance_succeeds:
+        candidates.close.assert_called_once_with()
 
 
 def test_overlapping_extractor_skips_candidate_selection_without_blocking_tick(

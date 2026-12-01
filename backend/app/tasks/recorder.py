@@ -38,8 +38,8 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Collection, Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from stat import S_ISREG
@@ -48,7 +48,7 @@ from uuid import uuid4
 
 import redis
 from filelock import FileLock, Timeout
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, or_, select
 
 from app.config import settings
 from app.tasks.celery_app import celery_app
@@ -355,6 +355,20 @@ def _source_recording_at(event_timestamp):
     )
 
 
+def _first_covering_recording(db, camera_ids: Collection[int], event_ts: datetime):
+    """Fetch sources in batches so vanished files cannot mask a later match."""
+    from app.models import RecordingClip
+
+    candidates = (
+        select(RecordingClip)
+        .where(RecordingClip.camera_id.in_(camera_ids), _source_recording_at(event_ts))
+        .order_by(RecordingClip.started_at.desc(), RecordingClip.id.desc())
+        .execution_options(yield_per=20)
+    )
+    with closing(db.scalars(candidates)) as rows:
+        return next((clip for clip in rows if _recording_covers_event(clip, event_ts)), None)
+
+
 def _entrance_clip_for(db, ev, ev_ts):
     """Entrance-camera preference for store-open clips (Issue 3, Aug
     2026): shop_opened_via_occupancy / inferred alerts anchor on
@@ -363,7 +377,7 @@ def _entrance_clip_for(db, ev, ev_ts):
     one of the store's entry_exit-tagged cameras covering the event
     time, or None (caller keeps the event camera's clip). No-op when
     the event camera already IS an entrance camera."""
-    from app.models import Camera, RecordingClip
+    from app.models import Camera
     from app.services.incident_foundations import entrance_camera_ids
 
     store_id = (ev.extra or {}).get("store_id")
@@ -375,14 +389,7 @@ def _entrance_clip_for(db, ev, ev_ts):
     entrance = entrance_camera_ids(db, int(store_id))
     if not entrance or ev.camera_id in entrance:
         return None
-    candidates = (db.query(RecordingClip)
-                    .filter(RecordingClip.camera_id.in_(sorted(entrance)),
-                            _source_recording_at(ev_ts))
-                    .order_by(RecordingClip.started_at.desc())
-                    .limit(20)
-                    .all())
-    return next((clip for clip in candidates
-                 if _recording_covers_event(clip, ev_ts)), None)
+    return _first_covering_recording(db, entrance, ev_ts)
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -1196,7 +1203,6 @@ def extract_pending_clips() -> None:
 
 def _recover_pending_clips() -> None:
     from app.database import SessionLocal
-    from app.models import RecordingClip
     recovery_hours = int(getattr(settings, "recording_source_retention_hours", 8))
     since = datetime.now(timezone.utc) - timedelta(hours=max(1, recovery_hours))
     _alert_clips_root().mkdir(parents=True, exist_ok=True)
@@ -1265,14 +1271,7 @@ def _recover_pending_clips() -> None:
                 continue
             if not ev.camera_id:
                 continue
-            candidates = (db.query(RecordingClip)
-                            .filter(RecordingClip.camera_id == ev.camera_id,
-                                    _source_recording_at(ev_ts))
-                            .order_by(RecordingClip.started_at.desc())
-                            .limit(20)
-                            .all())
-            clip = next((row for row in candidates
-                         if _recording_covers_event(row, ev_ts)), None)
+            clip = _first_covering_recording(db, (ev.camera_id,), ev_ts)
             if clip is not None:
                 _extract_one(db, alert, ev, clip, ev_ts)
 
