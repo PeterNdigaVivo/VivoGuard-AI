@@ -60,6 +60,8 @@ from app.utils.network import normalize_rtsp_transport
 
 log = logging.getLogger(__name__)
 
+_SOURCE_WINDOW_ID = re.compile(r"[0-9]{8}_[0-9]{4}")
+
 # Ordered windows: (start_hour, end_hour, suffix, seconds).
 _WINDOWS = [
     (0, 7, "0000", 25200),
@@ -444,6 +446,27 @@ def _recording_covers_event(clip, event_ts: datetime) -> bool:
     return info.st_mtime >= event_utc.timestamp() - 120
 
 
+def _resolve_recording_source(clip) -> Path | None:
+    """Resolve a recorder file in the window and store owned by its source row."""
+    if not clip or not clip.file_path or not _SOURCE_WINDOW_ID.fullmatch(clip.window_id or ""):
+        return None
+    try:
+        root = _clips_root()
+        directory = root.parent.resolve() / root.name / clip.window_id / str(clip.store_id or 0)
+        recorded_path = Path(clip.file_path)
+        source = recorded_path.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    # Earlier recorders used the camera ID alone or added their own attempt
+    # suffix. All recorder filenames start with the ID and end in .mp4.
+    if (
+        source != directory / recorded_path.name or source.suffix != ".mp4"
+        or source.stem.partition("_")[0] != str(clip.camera_id)
+    ):
+        return None
+    return source
+
+
 def _clip_source_matches_event(db, ev, clip) -> bool:
     """Allow alternate-camera evidence only for a same-store entrance.
 
@@ -779,7 +802,7 @@ def _stop_all(r) -> None:
 def _delete_window(db, window_id: str) -> bool:
     """Delete a completed window's directory + mark its rows deleted."""
     from app.models import RecordingClip
-    if re.fullmatch(r"[0-9]{8}_[0-9]{4}", window_id) is None:
+    if _SOURCE_WINDOW_ID.fullmatch(window_id) is None:
         log.warning("recorder: rejected invalid source window ID during removal")
         return False
 
@@ -1075,7 +1098,8 @@ def _extract_one(db, alert, ev, clip, ev_ts) -> bool:
     15s of the door opening. RE-ENCODED (libx264+aac+faststart), not
     stream-copied: the window recordings are fragmented mp4, which
     HTML5 <video> can't play directly."""
-    if (not _recording_covers_event(clip, ev_ts)
+    source = _resolve_recording_source(clip)
+    if (source is None or not _recording_covers_event(clip, ev_ts)
             or not _clip_source_matches_event(db, ev, clip)):
         log.warning(
             "recorder: rejected unbound evidence alert=%s cam=%s src_cam=%s",
@@ -1102,7 +1126,7 @@ def _extract_one(db, alert, ev, clip, ev_ts) -> bool:
         ) as staging_dir:
             staged = Path(staging_dir) / out.name
             cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-nostats",
-                   "-progress", "pipe:1", "-y", "-ss", str(offset), "-i", clip.file_path,
+                   "-progress", "pipe:1", "-y", "-ss", str(offset), "-i", str(source),
                    "-t", str(dur),
                    "-c:v", "libx264", "-preset", "veryfast",
                    "-c:a", "aac",
