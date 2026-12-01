@@ -27,7 +27,7 @@ def test_deploy_gate_waits_for_inference_coverage_recovery():
 
     assert "vg:inference:health" in deploy
     assert "docker compose exec -T api python -m app.utils.inference_recovery" in deploy
-    assert "inference coverage failed to recover after deploy" in deploy
+    assert "inference or recording coverage failed to recover after deploy" in deploy
 
 
 def test_deploy_gate_uses_a_cutoff_after_application_recreation():
@@ -37,15 +37,20 @@ def test_deploy_gate_uses_a_cutoff_after_application_recreation():
     cutoff = deploy.index("INFERENCE_RECOVERY_AFTER=$(date +%s)")
     gate = deploy.index('app.utils.inference_recovery --after "$INFERENCE_RECOVERY_AFTER"')
 
-    assert start < cutoff < gate
+    recorder_gate = deploy.index('--recording-after "$INFERENCE_RECOVERY_AFTER"')
+    success = deploy.index("Deploy complete.")
+
+    assert start < cutoff < gate < recorder_gate < success
+    assert "&& docker compose exec -T recorder" in deploy[gate:recorder_gate]
 
 
 def test_deploy_inference_timeout_uses_aggregate_diagnostics():
     root = Path(__file__).resolve().parents[2]
     deploy = (root / "scripts" / "deploy.sh").read_text()
-    timeout = deploy.split('echo "inference coverage failed to recover after deploy"', 1)[1]
+    timeout = deploy.split('echo "inference or recording coverage failed to recover after deploy"', 1)[1]
     timeout = timeout.split("exit 1", 1)[0]
 
     assert "python -m app.utils.inference_recovery --summary" in timeout
+    assert '--recording-after "$INFERENCE_RECOVERY_AFTER" --explain' in timeout
     assert "docker compose logs" not in timeout
     assert "latest inference health: %s" not in timeout

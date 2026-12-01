@@ -6,7 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from app.utils.inference_recovery import inference_recovered, read_release_sample
+from app.utils.inference_recovery import (
+    _configured_recording_recovery_error,
+    inference_recovered,
+    read_release_sample,
+    recording_recovery_error,
+)
 
 
 NOW = 1_000.0
@@ -85,6 +90,62 @@ def test_recovery_summary_prints_only_known_aggregate_fields():
         "critical_cameras_overdue": 0,
         "inference_queue_depth": 3,
     }
+
+
+@pytest.mark.parametrize(("overrides", "after", "expected_error"), [
+    ({}, 970, None),
+    ({}, 981, "recording heartbeat predates the release cutoff"),
+    ({"last_run_ts": NOW - 120}, 800, "recording heartbeat expired"),
+    ({"last_run_ts": NOW + 1}, 970, "recording heartbeat expired"),
+    ({"window_active": False, "cameras_recording": 0}, 970, None),
+    ({"window_active": False}, 970, "inactive window"),
+    ({"cameras_expected": 0, "cameras_recording": 0}, 970, None),
+    ({"cameras_recording": 0}, 970, "no cameras recording"),
+    ({"cameras_recording": 8}, 970, "invalid recording coverage"),
+    ({"cameras_recording": True}, 970, "invalid recording coverage"),
+    ({"window_active": None}, 970, "invalid recording coverage"),
+])
+def test_recording_recovery_requires_new_coverage_during_an_active_window(
+    overrides, after, expected_error,
+):
+    heartbeat = {
+        "last_run_ts": 981.8, "window_active": True,
+        "cameras_recording": 6, "cameras_expected": 7, **overrides,
+    }
+    error = recording_recovery_error(heartbeat, now=NOW, after=after)
+    if expected_error is None:
+        assert error is None
+    else:
+        assert error is not None and expected_error in error
+
+
+def test_configured_recording_recovery_distinguishes_disabled_from_missing(monkeypatch):
+    import redis
+
+    from app.config import settings
+
+    class EmptyBroker:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def get(self, key):
+            assert key == "vg:recording:health"
+            return None
+
+    def redis_client(*args, **kwargs):
+        assert settings.recording_enabled
+        return EmptyBroker()
+
+    monkeypatch.setattr(redis.Redis, "from_url", redis_client)
+    monkeypatch.setattr(settings, "recording_enabled", True)
+    assert _configured_recording_recovery_error(970) == (
+        "recording heartbeat unavailable or unreadable"
+    )
+    monkeypatch.setattr(settings, "recording_enabled", False)
+    assert _configured_recording_recovery_error(970) is None
 
 
 class _BrokerSample:

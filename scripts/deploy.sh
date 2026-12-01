@@ -115,7 +115,9 @@ done
 # Do not declare the release complete until the authoritative supervisor
 # breadcrumb is fresh, every latency-critical camera is inside its SLA, and a
 # configured fleet has both fresh frames and an active inference worker.
-echo "→ waiting for inference coverage recovery"
+# Also require a current recorder heartbeat and evidence of recording when
+# an enabled recorder is in an active window with cameras scheduled.
+echo "→ waiting for inference and recording recovery"
 INFERENCE_RECOVERY_TIMEOUT_SECONDS=${DEPLOY_INFERENCE_RECOVERY_TIMEOUT_SECONDS:-600}
 INFERENCE_RECOVERY_POLL_SECONDS=${DEPLOY_INFERENCE_RECOVERY_POLL_SECONDS:-5}
 INFERENCE_RECOVERY_DEADLINE=$((SECONDS + INFERENCE_RECOVERY_TIMEOUT_SECONDS))
@@ -125,16 +127,20 @@ while true; do
       2>/dev/null || true
   )
   if [ -n "$INFERENCE_HEALTH_JSON" ] && printf '%s' "$INFERENCE_HEALTH_JSON" \
-      | docker compose exec -T api python -m app.utils.inference_recovery --after "$INFERENCE_RECOVERY_AFTER"; then
+      | docker compose exec -T api python -m app.utils.inference_recovery --after "$INFERENCE_RECOVERY_AFTER" \
+      && docker compose exec -T recorder python -m app.utils.inference_recovery \
+        --recording-after "$INFERENCE_RECOVERY_AFTER"; then
     break
   fi
   if [ "$SECONDS" -ge "$INFERENCE_RECOVERY_DEADLINE" ]; then
-    echo "inference coverage failed to recover after deploy"
+    echo "inference or recording coverage failed to recover after deploy"
     if [ -z "$INFERENCE_HEALTH_JSON" ] || ! printf '%s' "$INFERENCE_HEALTH_JSON" \
         | docker compose exec -T api python -m app.utils.inference_recovery --summary; then
       echo "latest inference health: unavailable"
     fi
-    docker compose ps --format '{{.Service}} {{.State}} {{.Health}}' streamer worker-inference
+    docker compose exec -T recorder python -m app.utils.inference_recovery \
+      --recording-after "$INFERENCE_RECOVERY_AFTER" --explain || true
+    docker compose ps --format '{{.Service}} {{.State}} {{.Health}}' streamer worker-inference recorder
     exit 1
   fi
   sleep "$INFERENCE_RECOVERY_POLL_SECONDS"

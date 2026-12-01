@@ -1,4 +1,4 @@
-"""Check the supervisor heartbeat before a deployment reports recovery."""
+"""Check inference and recording heartbeats before reporting deployment recovery."""
 from __future__ import annotations
 
 import argparse
@@ -38,6 +38,50 @@ def inference_recovered(health: object, *, now: float, after: int | None = None)
     if total == 0:
         return fresh == 0 and active == 0
     return 0 < fresh <= total and 0 < active <= total
+
+
+def recording_recovery_error(health: object, *, now: float, after: int) -> str | None:
+    if not isinstance(health, dict):
+        return "recording heartbeat unavailable or unreadable"
+    age = _heartbeat_age(health, now)
+    if age is None or not 0 <= age < 120:
+        return "recording heartbeat expired or has an invalid timestamp"
+    if int(float(health["last_run_ts"])) <= after:
+        return "recording heartbeat predates the release cutoff"
+    window_active = health.get("window_active")
+    expected = health.get("cameras_expected")
+    recording = health.get("cameras_recording")
+    if (
+        type(window_active) is not bool
+        or type(expected) is not int
+        or type(recording) is not int
+        or not 0 <= recording <= expected
+    ):
+        return "invalid recording coverage"
+    if not window_active and recording:
+        return "recording count is inconsistent with an inactive window"
+    if window_active and expected and not recording:
+        return f"no cameras recording in an active window ({recording}/{expected})"
+    return None
+
+
+def _configured_recording_recovery_error(after: int) -> str | None:
+    import redis
+
+    from app.config import settings
+
+    if not settings.recording_enabled:
+        return None
+    try:
+        with redis.Redis.from_url(
+            settings.redis_url, socket_timeout=3, socket_connect_timeout=3,
+        ) as broker:
+            health = json.loads(broker.get("vg:recording:health"))
+    except redis.RedisError:
+        return "could not read recording data from Redis"
+    except (TypeError, ValueError):
+        return "recording heartbeat unavailable or unreadable"
+    return recording_recovery_error(health, now=time.time(), after=after)
 
 
 def recovery_summary(health: dict, *, now: float) -> dict:
@@ -163,11 +207,18 @@ if __name__ == "__main__":
         "--release-sample", nargs=4, type=int,
         metavar=("AFTER", "MIN_FRESH", "MIN_RECORDING", "MAX_QUEUE"),
     )
+    mode.add_argument("--recording-after", type=int, metavar="UNIX_SECONDS",
+                      help="require recorder recovery after service recreation")
     parser.add_argument("--explain", action="store_true",
-                        help="print the rejection reason for --release-sample")
+                        help="print the reason a release sample or recorder check failed")
     args = parser.parse_args()
-    if args.explain and args.release_sample is None:
-        parser.error("--explain requires --release-sample")
+    if args.explain and args.release_sample is None and args.recording_after is None:
+        parser.error("--explain requires --release-sample or --recording-after")
+    if args.recording_after is not None:
+        error = _configured_recording_recovery_error(args.recording_after)
+        if error and args.explain:
+            print(error, file=sys.stderr)
+        sys.exit(1 if error else 0)
     if args.release_sample is not None:
         def report_rejection(reason: str) -> None:
             print(reason, file=sys.stderr)
