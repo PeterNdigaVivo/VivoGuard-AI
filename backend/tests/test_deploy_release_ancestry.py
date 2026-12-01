@@ -15,9 +15,22 @@ BASH = (
 STUB = r"""
 git() {
   case "$1" in
-    rev-parse) printf 'cccccccccccccccccccccccccccccccccccccccc\n' ;;
+    rev-parse)
+      if [ "$2" = --is-shallow-repository ]; then
+        if [ "$SCENARIO" = shallow ]; then printf 'true\n'; else printf 'false\n'; fi
+      else
+        printf 'cccccccccccccccccccccccccccccccccccccccc\n'
+      fi
+      ;;
+    cat-file)
+      [ "$2" = -e ] || return 2
+      [ "$SCENARIO:$3" != "local_missing:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb^{commit}" ]
+      ;;
     merge-base)
       [ "$2" = --is-ancestor ] || return 2
+      if [ "$SCENARIO:$3" = "ancestry_error:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ]; then
+        return 128
+      fi
       printf 'checked %s\n' "$3"
       [ "$3" = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ]
       ;;
@@ -29,7 +42,7 @@ docker() {
     compose:ps)
       case "$6" in
         api) printf 'api-1\napi-2\n' ;;
-        worker-alerts) [ "$SCENARIO" != list_error ] || return 1 ;;
+        worker-alerts) [[ "$SCENARIO" != list_error && "$SCENARIO" != multiple_failures ]] || return 1 ;;
         streamer) printf 'streamer-1\n' ;;
         worker-inference|worker-training|recorder|frontend) return 0 ;;
         *) return 2 ;;
@@ -41,7 +54,8 @@ docker() {
         api-2:included|api-2:list_error|api-2:streamer_missing) printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' ;;
         streamer-1:streamer_missing) printf 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' ;;
         api-2:legacy) printf '\n' ;;
-        api-2:missing_release) printf 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' ;;
+        api-2:missing_release|api-2:local_missing|api-2:ancestry_error|api-2:multiple_failures|api-2:shallow)
+          printf 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' ;;
         api-2:bad_label) printf 'invalid-label\n' ;;
         api-2:inspect_error) return 1 ;;
         *) return 2 ;;
@@ -60,6 +74,10 @@ export -f docker git
         ("included", True, ""),
         ("legacy", True, ""),
         ("missing_release", False, "api revision " + "b" * 40 + " is absent"),
+        ("local_missing", False, "api revision " + "b" * 40 + " is missing from the local Git repository"),
+        ("ancestry_error", False, "cannot verify ancestry for api revision"),
+        ("shallow", False, "is unproven in this shallow repository"),
+        ("multiple_failures", False, "cannot list running containers for worker-alerts"),
         ("bad_label", False, "invalid running revision label for api"),
         ("inspect_error", False, "cannot inspect the running revision for api"),
         ("list_error", False, "cannot list running containers for worker-alerts"),
@@ -83,6 +101,10 @@ def test_release_preflight_checks_live_revisions(scenario, success, diagnostic):
     assert "checked " + "a" * 40 in result.stdout
     if diagnostic:
         assert diagnostic in result.stderr
+    if scenario == "multiple_failures":
+        assert "api revision " + "b" * 40 + " is absent" in result.stderr
+    if scenario == "local_missing":
+        assert "checked " + "b" * 40 not in result.stdout
 
 
 def test_deploy_preflight_blocks_a_streamer_release_missing_from_history():
