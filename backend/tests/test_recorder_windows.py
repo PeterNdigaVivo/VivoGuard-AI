@@ -22,7 +22,7 @@ from app.tasks import recorder
 from app.tasks.recorder import (
     _classify_ffmpeg_exit,
     _close_stale_camera_recordings, _close_window, _current_window,
-    _owned_recorder_pids, _pid_is_ffmpeg, _prune_expired_source_windows,
+    _owned_recorder_outputs, _pid_is_ffmpeg, _prune_expired_source_windows,
     _recording_health_snapshot,
     _recording_output_has_data, _recording_path, _repair_missing_recordings,
     _start_camera, _stop_all, _stop_tracked_camera_recorder,
@@ -298,7 +298,7 @@ def test_ffmpeg_exit_only_updates_failure_for_current_attempt(replacement) -> No
     redis.set.assert_not_called()
 
 
-def test_owned_recorder_pid_discovery_excludes_alert_extractors(
+def test_owned_recorder_output_discovery_excludes_alert_extractors(
     monkeypatch, tmp_path,
 ) -> None:
     proc = tmp_path / "proc"
@@ -320,7 +320,7 @@ def test_owned_recorder_pid_discovery_excludes_alert_extractors(
         proc if value == "/proc" else Path(value)
     ))
 
-    assert _owned_recorder_pids() == {101}
+    assert _owned_recorder_outputs() == {101: "/source.mp4"}
 
 
 def test_pid_check_excludes_alert_clip_ffmpeg(monkeypatch) -> None:
@@ -344,30 +344,36 @@ def test_pid_check_excludes_alert_clip_ffmpeg(monkeypatch) -> None:
     assert not _pid_is_ffmpeg(202)
 
 
-def test_stop_all_terminates_untracked_owned_recorders(monkeypatch) -> None:
+@pytest.mark.parametrize("tracked", [False, True])
+@pytest.mark.parametrize("reused_output", ["/source.mp4", "/replacement.mp4", None])
+def test_stop_all_rechecks_attempt_after_grace(monkeypatch, tracked, reused_output) -> None:
     signals = []
+    output = "/source.mp4"
+    tracked_key = "vg:recording:pid:101"
+    redis = Mock()
+    redis.scan_iter.return_value = iter([tracked_key] if tracked else [])
+    redis.get.return_value = json.dumps({"pid": 101, "path": output})
+    discovered = {} if tracked else {101: output}
 
-    class _Redis:
-        def scan_iter(self, *, match: str, count: int):
-            assert match == "vg:recording:pid:*"
-            assert count == 200
-            return iter(())
+    def finish_grace(seconds):
+        nonlocal output
+        assert seconds == 3
+        output = reused_output
 
-    monkeypatch.setattr(
-        "app.tasks.recorder._owned_recorder_pids", lambda: {101},
-    )
-    monkeypatch.setattr(
-        "app.tasks.recorder.os.kill",
-        lambda pid, sig: signals.append((pid, sig)),
-    )
-    monkeypatch.setattr(
-        "app.tasks.recorder.signal.SIGKILL", 9, raising=False,
-    )
-    monkeypatch.setattr("app.tasks.recorder.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr(recorder, "_owned_recorder_outputs", lambda: discovered)
+    monkeypatch.setattr(recorder, "_source_recorder_output", lambda _pid: output)
+    monkeypatch.setattr(recorder.os, "kill", lambda pid, sig: signals.append((pid, sig)))
+    monkeypatch.setattr(recorder.signal, "SIGKILL", 9, raising=False)
+    monkeypatch.setattr(recorder.time, "sleep", finish_grace)
 
-    _stop_all(_Redis())
+    _stop_all(redis)
 
-    assert signals == [(101, signal.SIGTERM), (101, 9)]
+    assert signals[0] == (101, signal.SIGTERM)
+    assert signals[1:] == ([(101, 9)] if reused_output == "/source.mp4" else [])
+    if tracked:
+        redis.delete.assert_called_once_with(tracked_key)
+    else:
+        redis.delete.assert_not_called()
 
 
 def test_after_hours_windows_are_bounded_and_date_stamped() -> None:

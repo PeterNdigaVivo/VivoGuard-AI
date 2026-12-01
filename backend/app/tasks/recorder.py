@@ -441,49 +441,49 @@ def _clip_source_matches_event(db, ev, clip) -> bool:
     return any("entry_exit" in (types or []) for (types,) in source_zones)
 
 
-def _pid_is_ffmpeg(pid: int, *, output_path: str | None = None) -> bool:
-    """Identify a source recorder and optionally verify its exact output file."""
+def _recorder_output_from_cmdline(raw: bytes) -> str | None:
+    cmdline = raw.rstrip(b"\0").split(b"\0")
+    if (
+        cmdline[-1]
+        and Path(os.fsdecode(cmdline[0])).name == "ffmpeg"
+        and b"+frag_keyframe+empty_moov" in cmdline
+        and b"copy" in cmdline
+    ):
+        return os.fsdecode(cmdline[-1])
+    return None
+
+
+def _source_recorder_output(pid: int) -> str | None:
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as fh:
-            cmdline = fh.read().rstrip(b"\0").split(b"\0")
-        return bool(
-            cmdline
-            and Path(os.fsdecode(cmdline[0])).name == "ffmpeg"
-            and b"+frag_keyframe+empty_moov" in cmdline
-            and b"copy" in cmdline
-            and (output_path is None or cmdline[-1] == os.fsencode(output_path))
-        )
-    except Exception:
-        return False
+            return _recorder_output_from_cmdline(fh.read())
+    except (OSError, ValueError):
+        return None
 
 
-def _owned_recorder_pids() -> set[int]:
-    """Return every live source-recorder ffmpeg, including untracked ones.
+def _pid_is_ffmpeg(pid: int, *, output_path: str | None = None) -> bool:
+    """Identify a source recorder and optionally verify its exact output file."""
+    actual = _source_recorder_output(pid)
+    return actual is not None and (output_path is None or actual == output_path)
 
-    Older releases could let Redis ownership keys expire before a long
-    recording window ended.  Once a key was lost or overwritten, rollover
-    could no longer stop that process.  Identify only the source-recorder
-    command signature; alert-clip extraction also uses ffmpeg in this
-    container and must never be interrupted by recorder reconciliation.
-    """
-    pids: set[int] = set()
-    proc_root = Path("/proc")
+
+def _owned_recorder_outputs() -> dict[int, str]:
+    """Find source recorders, including those whose Redis tracking expired."""
+    outputs: dict[int, str] = {}
     try:
-        entries = proc_root.iterdir()
+        entries = list(Path("/proc").iterdir())
     except OSError:
-        return pids
+        return outputs
     for entry in entries:
         if not entry.name.isdigit():
             continue
         try:
-            cmdline = (entry / "cmdline").read_bytes().split(b"\0")
-            if (cmdline and Path(os.fsdecode(cmdline[0])).name == "ffmpeg"
-                    and b"+frag_keyframe+empty_moov" in cmdline
-                    and b"copy" in cmdline):
-                pids.add(int(entry.name))
+            output = _recorder_output_from_cmdline((entry / "cmdline").read_bytes())
         except (OSError, ValueError):
             continue
-    return pids
+        if output is not None:
+            outputs[int(entry.name)] = output
+    return outputs
 
 
 def _any_recording_alive(r) -> bool:
@@ -715,30 +715,34 @@ def _publish_recording_health(db, r, window_id: str | None) -> None:
         log.warning("recorder: health telemetry publish failed: %s", exc)
 
 
-def _stop_all(r) -> None:
-    """Stop tracked and signature-owned source recorders after a grace.
+def _signal_source_recorders(outputs: dict[int, str], sig: int) -> None:
+    for pid, output in outputs.items():
+        if _pid_is_ffmpeg(pid, output_path=output):
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
 
-    Tracked PIDs are verified as ffmpeg to avoid PID-reuse accidents. The
-    source-recorder signature also recovers processes orphaned by old Redis
-    TTL behaviour without touching alert-clip extraction ffmpeg jobs.
-    """
-    pids = _owned_recorder_pids()
+
+def _stop_all(r) -> None:
+    """Stop the same source attempts on both sides of the grace period."""
+    outputs = _owned_recorder_outputs()
     for key in r.scan_iter(match="vg:recording:pid:*", count=200):
         try:
-            pid = int(json.loads(r.get(key) or "{}").get("pid") or 0)
-        except Exception:
-            pid = 0
-        if pid and _pid_is_ffmpeg(pid):
-            pids.add(pid)
+            item = json.loads(r.get(key) or "{}")
+            pid = int(item.get("pid") or 0)
+            tracked_output = item.get("path")
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            pid, tracked_output = 0, None
+        if pid > 0 and pid not in outputs:
+            output = _source_recorder_output(pid)
+            if output is not None and (not tracked_output or output == tracked_output):
+                outputs[pid] = output
         r.delete(key)
-    for pid in pids:
-        try: os.kill(pid, signal.SIGTERM)
-        except Exception: pass
-    if pids:
+    if outputs:
+        _signal_source_recorders(outputs, signal.SIGTERM)
         time.sleep(3)   # brief grace; most self-terminated at -t already
-    for pid in pids:
-        try: os.kill(pid, signal.SIGKILL)
-        except Exception: pass
+        _signal_source_recorders(outputs, signal.SIGKILL)
 
 
 def _delete_window(db, window_id: str) -> bool:
