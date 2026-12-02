@@ -246,6 +246,55 @@ def test_pending_clip_batch_excludes_completed_work_and_unusable_sources(
     ]
 
 
+def test_pending_clip_batch_prioritizes_distinct_alerts_before_fallbacks(tmp_path, monkeypatch):
+    monkeypatch.setattr(recorder.settings, "recordings_dir", str(tmp_path))
+    now = datetime(2026, 8, 25, 9, 0, tzinfo=timezone.utc)
+    window = "20260825_0700"
+    source_dir = tmp_path / "clips" / window / "0"
+    source_dir.mkdir(parents=True)
+    with _session() as db:
+        cameras = [
+            Camera(name=f"Camera {index}", brand="generic",
+                   connection_type="lan_rtsp", host="127.0.0.1")
+            for index in range(2)
+        ]
+        db.add_all(cameras)
+        db.flush()
+        alerts = []
+        recordings = []
+        for camera, alert_age, recording_count in zip(cameras, (2, 1), (4, 1)):
+            event_at = now - timedelta(minutes=alert_age)
+            event = DetectionEvent(
+                camera_id=camera.id, detection_type="intrusion", confidence=0.9,
+                bbox_json=[0, 0, 1, 1], timestamp=event_at, extra={},
+            )
+            db.add(event)
+            db.flush()
+            alert = Alert(event_id=event.id, created_at=event_at)
+            db.add(alert)
+            alerts.append(alert)
+            camera_recordings = []
+            for attempt in range(recording_count):
+                path = source_dir / f"{camera.id}_{attempt}.mp4"
+                path.write_bytes(b"synthetic recording")
+                recording = RecordingClip(
+                    camera_id=camera.id, window_id=window, file_path=str(path),
+                    started_at=event_at - timedelta(minutes=attempt + 1),
+                    ended_at=now, status="completed",
+                )
+                db.add(recording)
+                camera_recordings.append(recording)
+            recordings.append(camera_recordings)
+        db.commit()
+
+        since = now - timedelta(hours=1)
+        primary = [(alerts[0].id, recordings[0][0].id), (alerts[1].id, recordings[1][0].id)]
+        fallback = (alerts[0].id, recordings[0][1].id)
+        for limit, expected in [(0, []), (1, primary[:1]), (2, primary), (4, [*primary, fallback])]:
+            rows = _pending_alert_clip_rows(db, since, limit=limit)
+            assert [(alert.id, clip.id) for alert, _event, clip in rows] == expected
+
+
 def test_open_close_backfill_excludes_completed_clips_before_limit():
     now = datetime(2026, 8, 25, 9, 0, tzinfo=timezone.utc)
     with _session() as db:

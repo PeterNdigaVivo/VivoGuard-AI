@@ -41,7 +41,7 @@ import time
 from collections.abc import Collection, Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
-from itertools import islice
+from itertools import groupby
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from tempfile import TemporaryDirectory
@@ -1220,9 +1220,11 @@ def _alert_clip_retention_expired(cutoff: datetime):
 
 
 def _pending_alert_clip_rows(db, since: datetime, *, limit: int = 1000):
-    """Fill a bounded, oldest-first batch with sources that cover their events."""
+    """Select a covering source per alert before filling spare slots with fallbacks."""
     from app.models import Alert, DetectionEvent, RecordingClip
 
+    if limit <= 0:
+        return []
     candidates = (
         select(Alert, DetectionEvent, RecordingClip)
         .select_from(Alert)
@@ -1239,11 +1241,24 @@ def _pending_alert_clip_rows(db, since: datetime, *, limit: int = 1000):
     )
     # Legacy rows may have no stored size, and files can disappear after
     # finalization. Close the cursor before extraction commits any changes.
+    primary_rows = []
+    fallback_rows = []
     with closing(db.execute(candidates)) as rows:
-        eligible = (
-            row for row in rows if _covering_recording_source(row[2], row[1].timestamp) is not None
-        )
-        return list(islice(eligible, limit))
+        for _, alert_rows in groupby(rows, key=lambda row: row[0].id):
+            eligible = (
+                row for row in alert_rows
+                if _covering_recording_source(row[2], row[1].timestamp) is not None
+            )
+            primary = next(eligible, None)
+            if primary is None:
+                continue
+            primary_rows.append(primary)
+            if len(primary_rows) == limit:
+                break
+            fallback = next(eligible, None)
+            if fallback is not None:
+                fallback_rows.append(fallback)
+    return primary_rows + fallback_rows[:limit - len(primary_rows)]
 
 
 def _pending_open_close_clip_rows(db, since: datetime, *, limit: int = 200):
