@@ -42,6 +42,9 @@ def test_deploy_gate_uses_a_cutoff_after_application_recreation():
 
     assert start < cutoff < gate < recorder_gate < success
     assert "&& docker compose exec -T recorder" in deploy[gate:recorder_gate]
+    assert '--minimum-cameras "$DEPLOY_MIN_FRESH_CAMERAS"' in deploy[gate:recorder_gate]
+    assert '--minimum-cameras "$DEPLOY_MIN_RECORDING_CAMERAS"' in deploy[recorder_gate:success]
+    assert deploy.index("Deployment camera minimums must be nonnegative integers") < start
 
 
 def test_deploy_inference_timeout_uses_aggregate_diagnostics():

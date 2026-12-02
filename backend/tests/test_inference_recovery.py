@@ -101,6 +101,22 @@ def test_recovery_after_recreation_rejects_standard_overdue_via_cli():
     assert result.stdout == result.stderr == ""
 
 
+@pytest.mark.parametrize(("threshold", "expected"), [(7, 0), (8, 0), (9, 1)])
+def test_post_restart_inference_cannot_pass_below_configured_minimum(threshold, expected):
+    cutoff = int(time.time()) - 5
+    heartbeat = {**HEALTH, "last_run_ts": cutoff + 2, "standard_cameras_overdue": 0}
+    command = [
+        sys.executable, "-B", "-m", "app.utils.inference_recovery", "--after", str(cutoff),
+        "--minimum-cameras", str(threshold),
+    ]
+    result = subprocess.run(
+        command, input=json.dumps(heartbeat), text=True, capture_output=True,
+        cwd=Path(__file__).resolve().parents[1], timeout=10, check=False,
+    )
+
+    assert result.returncode == expected, result.stderr
+
+
 def test_recovery_summary_prints_only_known_aggregate_fields():
     heartbeat = {
         **HEALTH, "last_run_ts": "invalid-timestamp", "cameras_fresh": "opaque-value",
@@ -151,6 +167,23 @@ def test_recording_recovery_requires_new_coverage_during_an_active_window(
         assert error is not None and expected_error in error
 
 
+@pytest.mark.parametrize(("window_active", "recording", "minimum", "expected"), [
+    (True, 6, 5, None),
+    (True, 6, 6, None),
+    (True, 6, 7, "recording coverage 6/7 is below 7"),
+    (False, 0, 7, None),
+])
+def test_post_restart_recording_enforces_minimum_in_active_window(
+    window_active, recording, minimum, expected,
+):
+    heartbeat = {
+        "last_run_ts": 981.8, "window_active": window_active,
+        "cameras_expected": 7, "cameras_recording": recording,
+    }
+
+    assert recording_recovery_error(heartbeat, now=NOW, after=970, min_recording=minimum) == expected
+
+
 def test_configured_recording_recovery_distinguishes_disabled_from_missing(monkeypatch):
     import redis
 
@@ -178,6 +211,9 @@ def test_configured_recording_recovery_distinguishes_disabled_from_missing(monke
     )
     monkeypatch.setattr(settings, "recording_enabled", False)
     assert _configured_recording_recovery_error(970) is None
+    assert _configured_recording_recovery_error(970, min_recording=1) == (
+        "recording is disabled but a recovery minimum is set"
+    )
 
 
 class _BrokerSample:

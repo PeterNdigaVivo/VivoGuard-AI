@@ -7,6 +7,16 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# Site-specific minimums for fresh inference feeds and in-window recordings.
+# Leaving either unset uses the normal recovery checks for that service.
+DEPLOY_MIN_FRESH_CAMERAS=${DEPLOY_MIN_FRESH_CAMERAS-0}
+DEPLOY_MIN_RECORDING_CAMERAS=${DEPLOY_MIN_RECORDING_CAMERAS-0}
+if [[ ! "$DEPLOY_MIN_FRESH_CAMERAS" =~ ^[0-9]+$ ||
+      ! "$DEPLOY_MIN_RECORDING_CAMERAS" =~ ^[0-9]+$ ]]; then
+  echo "Deployment camera minimums must be nonnegative integers" >&2
+  exit 1
+fi
+
 # 1. Sanity-check prerequisites.
 command -v docker >/dev/null         || { echo "docker not found"; exit 1; }
 docker compose version >/dev/null    || { echo "docker compose plugin not found"; exit 1; }
@@ -128,18 +138,22 @@ while true; do
   )
   if [ -n "$INFERENCE_HEALTH_JSON" ] && printf '%s' "$INFERENCE_HEALTH_JSON" \
       | docker compose exec -T api python -m app.utils.inference_recovery --after "$INFERENCE_RECOVERY_AFTER" \
+        --minimum-cameras "$DEPLOY_MIN_FRESH_CAMERAS" \
       && docker compose exec -T recorder python -m app.utils.inference_recovery \
-        --recording-after "$INFERENCE_RECOVERY_AFTER"; then
+        --recording-after "$INFERENCE_RECOVERY_AFTER" \
+        --minimum-cameras "$DEPLOY_MIN_RECORDING_CAMERAS"; then
     break
   fi
   if [ "$SECONDS" -ge "$INFERENCE_RECOVERY_DEADLINE" ]; then
     echo "inference or recording coverage failed to recover after deploy"
+    echo "Required camera minimums are $DEPLOY_MIN_FRESH_CAMERAS fresh and $DEPLOY_MIN_RECORDING_CAMERAS recording"
     if [ -z "$INFERENCE_HEALTH_JSON" ] || ! printf '%s' "$INFERENCE_HEALTH_JSON" \
         | docker compose exec -T api python -m app.utils.inference_recovery --summary; then
       echo "latest inference health: unavailable"
     fi
     docker compose exec -T recorder python -m app.utils.inference_recovery \
-      --recording-after "$INFERENCE_RECOVERY_AFTER" --explain || true
+      --recording-after "$INFERENCE_RECOVERY_AFTER" --explain \
+      --minimum-cameras "$DEPLOY_MIN_RECORDING_CAMERAS" || true
     docker compose ps --format '{{.Service}} {{.State}} {{.Health}}' streamer worker-inference recorder
     exit 1
   fi

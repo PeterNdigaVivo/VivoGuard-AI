@@ -17,7 +17,9 @@ def _heartbeat_age(health: dict, now: float) -> float | None:
     return age if math.isfinite(age) else None
 
 
-def inference_recovered(health: object, *, now: float, after: int | None = None) -> bool:
+def inference_recovered(
+    health: object, *, now: float, after: int | None = None, min_fresh: int = 0,
+) -> bool:
     if not isinstance(health, dict):
         return False
     age = _heartbeat_age(health, now)
@@ -33,7 +35,7 @@ def inference_recovered(health: object, *, now: float, after: int | None = None)
     overdue = health.get("critical_cameras_overdue")
     if any(type(count) is not int or count < 0 for count in (total, fresh, active, overdue)):
         return False
-    if overdue != 0:
+    if overdue != 0 or fresh < min_fresh:
         return False
     if after is not None:
         # A new supervisor must prove the ordinary-camera SLA recovered too.
@@ -45,7 +47,9 @@ def inference_recovered(health: object, *, now: float, after: int | None = None)
     return 0 < fresh <= total and 0 < active <= total
 
 
-def recording_recovery_error(health: object, *, now: float, after: int) -> str | None:
+def recording_recovery_error(
+    health: object, *, now: float, after: int, min_recording: int = 0,
+) -> str | None:
     if not isinstance(health, dict):
         return "recording heartbeat unavailable or unreadable"
     age = _heartbeat_age(health, now)
@@ -67,16 +71,18 @@ def recording_recovery_error(health: object, *, now: float, after: int) -> str |
         return "recording count is inconsistent with an inactive window"
     if window_active and expected and not recording:
         return f"no cameras recording in an active window ({recording}/{expected})"
+    if window_active and recording < min_recording:
+        return f"recording coverage {recording}/{expected} is below {min_recording}"
     return None
 
 
-def _configured_recording_recovery_error(after: int) -> str | None:
+def _configured_recording_recovery_error(after: int, *, min_recording: int = 0) -> str | None:
     import redis
 
     from app.config import settings
 
     if not settings.recording_enabled:
-        return None
+        return "recording is disabled but a recovery minimum is set" if min_recording else None
     try:
         with redis.Redis.from_url(
             settings.redis_url, socket_timeout=3, socket_connect_timeout=3,
@@ -86,7 +92,9 @@ def _configured_recording_recovery_error(after: int) -> str | None:
         return "could not read recording data from Redis"
     except (TypeError, ValueError):
         return "recording heartbeat unavailable or unreadable"
-    return recording_recovery_error(health, now=time.time(), after=after)
+    return recording_recovery_error(
+        health, now=time.time(), after=after, min_recording=min_recording,
+    )
 
 
 def recovery_summary(health: dict, *, now: float) -> dict:
@@ -216,11 +224,22 @@ if __name__ == "__main__":
                       help="require recorder recovery after service recreation")
     parser.add_argument("--explain", action="store_true",
                         help="print the reason a release sample or recorder check failed")
+    parser.add_argument(
+        "--minimum-cameras", type=int,
+        help="minimum fresh feeds for --after or active recordings for --recording-after",
+    )
     args = parser.parse_args()
+    if args.minimum_cameras is not None and (
+        args.minimum_cameras < 0 or (args.after is None and args.recording_after is None)
+    ):
+        parser.error("--minimum-cameras requires a nonnegative count and a post-restart check")
+    minimum = args.minimum_cameras or 0
     if args.explain and args.release_sample is None and args.recording_after is None:
         parser.error("--explain requires --release-sample or --recording-after")
     if args.recording_after is not None:
-        error = _configured_recording_recovery_error(args.recording_after)
+        error = _configured_recording_recovery_error(
+            args.recording_after, min_recording=minimum,
+        )
         if error and args.explain:
             print(error, file=sys.stderr)
         sys.exit(1 if error else 0)
@@ -245,4 +264,7 @@ if __name__ == "__main__":
             sys.exit(1)
         print("latest inference health: " + json.dumps(recovery_summary(heartbeat, now=now)))
     else:
-        sys.exit(0 if inference_recovered(heartbeat, now=now, after=args.after) else 1)
+        recovered = inference_recovered(
+            heartbeat, now=now, after=args.after, min_fresh=minimum,
+        )
+        sys.exit(0 if recovered else 1)
