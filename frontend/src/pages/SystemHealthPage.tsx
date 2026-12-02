@@ -85,13 +85,31 @@ interface PerfReport {
 
 export default function SystemHealthPage() {
   const [data, setData] = useState<SystemHealth | null>(null)
+  const [healthUnavailable, setHealthUnavailable] = useState(false)
   const [perf, setPerf] = useState<PerfReport | null>(null)
   const [capacity, setCapacity] = useState<CapacityAcceptance | null>(null)
   useEffect(() => {
-    const fetch = () => api<SystemHealth>('/system/health').then(setData).catch(console.error)
-    fetch()
-    const t = setInterval(fetch, 5000)
-    return () => clearInterval(t)
+    let nextRequest = 0
+    let lastSettledRequest = 0
+    const refresh = async () => {
+      const request = ++nextRequest
+      let snapshot: SystemHealth | null = null
+      try {
+        snapshot = await api<SystemHealth>('/system/health')
+      } catch {
+        // A failed refresh must invalidate the previous healthy snapshot.
+      }
+      if (request <= lastSettledRequest) return
+      lastSettledRequest = request
+      setData(snapshot)
+      setHealthUnavailable(snapshot == null)
+    }
+    void refresh()
+    const timer = setInterval(refresh, 5000)
+    return () => {
+      lastSettledRequest = Infinity
+      clearInterval(timer)
+    }
   }, [])
   useEffect(() => {
     const f = () => api<CapacityAcceptance>('/system/inference-acceptance').then(setCapacity).catch(() => {})
@@ -106,7 +124,14 @@ export default function SystemHealthPage() {
     return () => clearInterval(t)
   }, [])
 
-  if (!data) return <div className="p-6 text-slate-500 dark:text-slate-300">Loading…</div>
+  if (!data) return (
+    <div className="p-6">
+      <PageHeader title="System Health" />
+      <p role="status" className="mt-3 text-sm text-slate-600 dark:text-slate-300">
+        {healthUnavailable ? 'Live system health is unavailable. Retrying automatically.' : 'Loading…'}
+      </p>
+    </div>
+  )
 
   const usedPct = data.disk_total_gb ? Math.round(data.disk_used_gb / data.disk_total_gb * 100) : 0
   const duration = (seconds: number | null) => {
@@ -115,11 +140,13 @@ export default function SystemHealthPage() {
     return `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`
   }
   const inferenceDegraded = data.inference_pipeline != null && (
-    data.inference_pipeline.cameras_fresh === null ||
+    !(data.inference_pipeline.cameras_total > 0) ||
+    data.inference_pipeline.cameras_fresh !== data.inference_pipeline.cameras_total ||
+    !(Number(data.inference_pipeline.cameras_actively_inferencing) > 0) ||
+    data.inference_pipeline.critical_cameras_overdue !== 0 ||
+    data.inference_pipeline.standard_cameras_overdue !== 0 ||
     (data.inference_pipeline.cameras_without_frames ?? 0) > 0 ||
-    (data.inference_pipeline.cameras_waiting_for_worker ?? 0) > 0 ||
-    (data.inference_pipeline.critical_cameras_overdue ?? 0) > 0 ||
-    (data.inference_pipeline.standard_cameras_overdue ?? 0) > 0
+    data.inference_pipeline.cameras_waiting_for_worker !== 0
   )
   const recording = data.recording_pipeline
   const workerBackends = Object.entries(data.inference_worker_backends ?? {})
@@ -215,14 +242,12 @@ export default function SystemHealthPage() {
           <div className="text-sm font-semibold text-slate-700 dark:text-slate-200">
             Inference Coverage and Capacity
           </div>
-          {data.inference_pipeline && (
-            <Badge color={inferenceDegraded ? 'amber' : 'green'}>
-              {inferenceDegraded ? 'Degraded' : 'Current'}
-            </Badge>
-          )}
+          <Badge color={!data.inference_pipeline || inferenceDegraded ? 'amber' : 'green'}>
+            {!data.inference_pipeline ? 'Unavailable' : inferenceDegraded ? 'Degraded' : 'Current'}
+          </Badge>
         </div>
         {!data.inference_pipeline ? (
-          <div className="text-sm text-slate-400 dark:text-slate-400">No inference supervisor telemetry.</div>
+          <div className="text-sm text-slate-400 dark:text-slate-400">No current inference supervisor telemetry.</div>
         ) : (
           <div className="grid grid-cols-2 md:grid-cols-5 gap-4 text-sm">
             <div><div className="text-xs text-slate-500">AI cameras</div><div className="text-xl font-semibold">{data.inference_pipeline.cameras_total}</div></div>
@@ -240,9 +265,13 @@ export default function SystemHealthPage() {
             <div>
               <div className="flex items-center justify-between">
                 <span className="font-medium">Critical-camera coverage age</span>
-                <Badge color={(data.inference_pipeline.critical_cameras_overdue ?? 0) > 0 ? 'red' : 'green'}>
-                  {data.inference_pipeline.critical_cameras_overdue ?? '—'} overdue
-                </Badge>
+                {data.inference_pipeline.critical_cameras_overdue == null ? (
+                  <Badge color="amber">SLA unavailable</Badge>
+                ) : (
+                  <Badge color={data.inference_pipeline.critical_cameras_overdue > 0 ? 'red' : 'slate'}>
+                    {data.inference_pipeline.critical_cameras_overdue} overdue
+                  </Badge>
+                )}
               </div>
               <div className="mt-1 text-lg font-semibold">
                 {duration(data.inference_pipeline.critical_max_gap_seconds)} / {duration(data.inference_pipeline.critical_gap_sla_seconds)} SLA
@@ -257,9 +286,13 @@ export default function SystemHealthPage() {
             <div>
               <div className="flex items-center justify-between">
                 <span className="font-medium">Standard-camera coverage age</span>
-                <Badge color={(data.inference_pipeline.standard_cameras_overdue ?? 0) > 0 ? 'red' : 'green'}>
-                  {data.inference_pipeline.standard_cameras_overdue ?? '—'} overdue
-                </Badge>
+                {data.inference_pipeline.standard_cameras_overdue == null ? (
+                  <Badge color="amber">SLA unavailable</Badge>
+                ) : (
+                  <Badge color={data.inference_pipeline.standard_cameras_overdue > 0 ? 'red' : 'slate'}>
+                    {data.inference_pipeline.standard_cameras_overdue} overdue
+                  </Badge>
+                )}
               </div>
               <div className="mt-1 text-lg font-semibold">
                 {duration(data.inference_pipeline.standard_max_gap_seconds)} / {duration(data.inference_pipeline.standard_gap_sla_seconds)} SLA
@@ -274,7 +307,7 @@ export default function SystemHealthPage() {
           </div>
         )}
         <div className="mt-2 text-xs font-medium text-amber-700 dark:text-amber-400">
-          Fresh video does not prove continuous AI coverage. Use the measured coverage ages and overdue counts above; alert volume alone is not a health signal.
+          SLA overdue counts cover cameras with fresh feeds. Check fresh-feed coverage separately.
         </div>
       </Card>
 

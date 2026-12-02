@@ -9,6 +9,9 @@ import time
 from collections.abc import Callable
 
 
+INFERENCE_HEARTBEAT_MAX_AGE_SECONDS = 120
+
+
 def _heartbeat_age(health: dict, now: float) -> float | None:
     try:
         age = now - float(health["last_run_ts"])
@@ -35,7 +38,7 @@ def inference_recovered(
     if not isinstance(health, dict):
         return False
     age = _heartbeat_age(health, now)
-    if age is None or not 0 <= age <= 120:
+    if age is None or not 0 <= age <= INFERENCE_HEARTBEAT_MAX_AGE_SECONDS:
         return False
 
     # The deployment cutoff has whole-second precision. Wait for the next second.

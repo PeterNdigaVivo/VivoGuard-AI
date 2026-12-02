@@ -294,3 +294,37 @@ def test_camera_stream_health_rejects_invalid_telemetry(monkeypatch, raw):
     for field in ("last_frame_at", "last_health_at", "inference_last_heartbeat",
                   "seconds_since_last_frame", "seconds_since_last_health_write"):
         assert result[field] is None
+
+
+@pytest.mark.parametrize(("timestamp", "is_current"), [
+    (990, True),
+    (880, True),
+    (879, False),
+    (1001, False),
+    (True, False),
+    ("NaN", False),
+    (None, False),
+])
+def test_system_health_only_returns_current_inference_coverage(monkeypatch, timestamp, is_current):
+    pipeline = {
+        "last_run_ts": timestamp,
+        "cameras_total": 113,
+        "cameras_fresh": 84,
+        "critical_cameras_overdue": 0,
+        "standard_cameras_overdue": 0,
+    }
+    frame_buffer = Mock()
+    frame_buffer.r.get.side_effect = {"vg:inference:health": json.dumps(pipeline)}.get
+    monkeypatch.setattr("app.api.system.FrameBuffer", lambda: frame_buffer)
+    monkeypatch.setattr("app.api.system.time.time", lambda: 1000)
+    monkeypatch.setattr("app.api.system.shutil.disk_usage", lambda _path: SimpleNamespace(
+        total=100, used=10, free=90,
+    ))
+    monkeypatch.setitem(sys.modules, "torch", None)
+    db = Mock()
+    db.query.return_value.filter.return_value.all.return_value = []
+    db.query.return_value.filter.return_value.scalar.return_value = 0
+
+    snapshot = system_health(db=db, _u=None)
+
+    assert snapshot["inference_pipeline"] == (pipeline if is_current else None)

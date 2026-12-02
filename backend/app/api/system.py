@@ -17,7 +17,10 @@ from app.database import get_db
 from app.deps import get_current_user
 from app.models import Alert, Camera, DetectionEvent
 from app.stream.frame_buffer import FrameBuffer
-from app.utils.inference_recovery import current_recording_heartbeat
+from app.utils.inference_recovery import (
+    INFERENCE_HEARTBEAT_MAX_AGE_SECONDS,
+    current_recording_heartbeat,
+)
 from app.utils.stream_secrets import redact_stream_credentials
 
 router = APIRouter(prefix="/system", tags=["system"])
@@ -350,9 +353,10 @@ def system_health(db: Session = Depends(get_db), _u=Depends(get_current_user)):
                         .filter(Alert.created_at >= datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0))
                         .scalar() or 0)
 
-    inference_pipeline = _decode_inference_pipeline(
-        fb.r.get("vg:inference:health"),
-    )
+    inference_pipeline = _decode_inference_pipeline(fb.r.get("vg:inference:health"))
+    pipeline_age = _pipeline_age_seconds(inference_pipeline, now=time.time())
+    if pipeline_age is None or pipeline_age > INFERENCE_HEARTBEAT_MAX_AGE_SECONDS:
+        inference_pipeline = None
     inference_batch_shadow = _decode_inference_pipeline(
         fb.r.get("vg:inference:batch-shadow-health"),
     )
