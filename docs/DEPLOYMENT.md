@@ -82,6 +82,11 @@ The check reports unavailable images across all running application containers
 without adding tags. The deploy script verifies the same inventory before it
 tags rollback images or starts a build.
 
+For upgrades, every running application container must carry its Git revision
+label, and that revision must be part of the release history. An unlabeled
+container blocks the upgrade until its source revision is verified through
+the original build records and reconciled with the release.
+
 ### 2.2 With MinIO (S3-compatible local store)
 
 If you need an S3 API for alert clip retention, recordings export, or

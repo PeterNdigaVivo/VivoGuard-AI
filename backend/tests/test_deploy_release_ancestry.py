@@ -45,20 +45,26 @@ git() {
 docker() {
   case "$1:$2" in
     compose:ps)
+      [[ "$SCENARIO" != first_install ]] || return 0
       case "$6" in
         api) printf 'api-1\napi-2\n' ;;
         worker-alerts) [[ "$SCENARIO" != list_error && "$SCENARIO" != multiple_failures ]] || return 1 ;;
         streamer) printf 'streamer-1\n' ;;
-        worker-inference|worker-training|recorder|frontend) return 0 ;;
+        worker-training)
+          if [ "$SCENARIO" = unlabeled_training ]; then printf 'training-1\n'; fi
+          ;;
+        worker-inference|recorder|frontend) return 0 ;;
         *) return 2 ;;
       esac
       ;;
     container:inspect)
       case "$5:$SCENARIO" in
         api-1:*) printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' ;;
-        api-2:included|api-2:list_error|api-2:streamer_missing) printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' ;;
+        api-2:included|api-2:list_error|api-2:streamer_missing|api-2:unlabeled_training)
+          printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' ;;
         streamer-1:streamer_missing) printf 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' ;;
-        api-2:legacy) printf '\n' ;;
+        streamer-1:*) printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' ;;
+        api-2:legacy|training-1:unlabeled_training) printf '\n' ;;
         api-2:missing_release|api-2:local_missing|api-2:ancestry_error|api-2:multiple_failures|api-2:shallow)
           printf 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' ;;
         api-2:bad_label) printf 'invalid-label\n' ;;
@@ -77,7 +83,9 @@ export -f docker git
     ("scenario", "success", "diagnostic"),
     [
         ("included", True, ""),
-        ("legacy", True, ""),
+        ("first_install", True, ""),
+        ("legacy", False, "missing running revision label for api"),
+        ("unlabeled_training", False, "missing running revision label for worker-training"),
         ("missing_release", False, "api revision " + "b" * 40 + " is absent"),
         ("local_missing", False, "api revision " + "b" * 40 + " is missing from the local Git repository"),
         ("ancestry_error", False, "cannot verify ancestry for api revision"),
@@ -93,7 +101,8 @@ def test_release_preflight_checks_live_revisions(scenario, success, diagnostic):
         pytest.skip("Bash is required by the Compose deployment scripts")
 
     result = subprocess.run(
-        [str(BASH), "-c", STUB + "bash scripts/verify-release-ancestry.sh HEAD api worker-alerts"],
+        [str(BASH), "-c",
+         STUB + "bash scripts/verify-release-ancestry.sh HEAD api worker-alerts worker-training"],
         cwd=ROOT,
         env={**os.environ, "SCENARIO": scenario},
         capture_output=True,
@@ -103,7 +112,7 @@ def test_release_preflight_checks_live_revisions(scenario, success, diagnostic):
     )
 
     assert (result.returncode == 0) is success, result.stderr
-    assert "checked " + "a" * 40 in result.stdout
+    assert ("checked " + "a" * 40 in result.stdout) is (scenario != "first_install")
     if diagnostic:
         assert diagnostic in result.stderr
     if scenario == "multiple_failures":
@@ -114,6 +123,7 @@ def test_release_preflight_checks_live_revisions(scenario, success, diagnostic):
 
 @pytest.mark.parametrize(("scenario", "reason"), [
     ("streamer_missing", "streamer revision " + "b" * 40 + " is absent"),
+    ("unlabeled_training", "missing running revision label for worker-training"),
     ("dirty_build", "application build inputs differ from Git HEAD"),
 ])
 def test_deploy_preflight_refuses_unverified_build_inputs(scenario, reason):

@@ -21,7 +21,11 @@ for service in "$@"; do
       failed=1
       continue
     fi
-    [ -n "$running" ] || continue
+    if [ -z "$running" ]; then
+      echo "Release preflight failed: missing running revision label for $service" >&2
+      failed=1
+      continue
+    fi
     if [[ ! "$running" =~ ^[0-9a-f]{40}$ ]]; then
       echo "Release preflight failed: invalid running revision label for $service" >&2
       failed=1
