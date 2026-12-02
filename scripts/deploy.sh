@@ -48,7 +48,7 @@ fi
 # 3. Build images. Build every named application service explicitly so a new
 # queue/worker cannot be omitted from a release by an obsolete service alias.
 release_revision=$(git rev-parse --verify HEAD)
-build_changes=$(git status --porcelain=v1 --untracked-files=all -- backend frontend streamer 'docker-compose*.yml')
+build_changes=$(git status --porcelain=v1 --untracked-files=all -- .dockerignore backend frontend streamer 'docker-compose*.yml')
 if [ -n "$build_changes" ]; then
   echo "Release preflight failed: application build inputs differ from Git HEAD" >&2
   exit 1

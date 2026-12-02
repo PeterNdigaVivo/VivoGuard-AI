@@ -1,0 +1,20 @@
+# Install dependencies in the image and compile only frontend build inputs.
+**
+!Dockerfile
+!package.json
+!package-lock.json*
+!index.html
+!nginx.conf
+!postcss.config.js
+!tailwind.config.js
+!tsconfig.json
+!vite.config.ts
+!src
+!src/**
+!public
+!public/**
+
+**/.env*
+**/*.local
+**/*.key
+**/*.pem

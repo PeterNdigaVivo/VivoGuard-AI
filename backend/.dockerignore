@@ -1,0 +1,19 @@
+# Inputs shared by Dockerfile.api and Dockerfile.worker.
+**
+!Dockerfile.api
+!Dockerfile.worker
+!requirements.api.txt
+!requirements.worker.*.txt
+!alembic.ini
+!alembic
+!alembic/**
+!app
+!app/**
+!scripts
+!scripts/**
+
+**/__pycache__
+**/*.py[cod]
+**/.env*
+**/*.key
+**/*.pem

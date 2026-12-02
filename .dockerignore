@@ -1,0 +1,17 @@
+# The streamer builds from the repository root and copies these two trees.
+**
+!backend
+backend/**
+!backend/app
+!backend/app/**
+!streamer
+streamer/**
+!streamer/Dockerfile
+!streamer/streamer
+!streamer/streamer/**
+
+**/__pycache__
+**/*.py[cod]
+**/.env*
+**/*.key
+**/*.pem
