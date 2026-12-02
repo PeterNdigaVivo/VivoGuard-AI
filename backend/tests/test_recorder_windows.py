@@ -194,6 +194,50 @@ def test_window_start_continues_when_one_store_output_path_is_blocked(
     assert str(tmp_path) not in caplog.text
 
 
+@pytest.mark.parametrize(("phase", "reason"), [
+    ("missing_host", "source_configuration_unavailable"),
+    ("build_url", "source_configuration_unavailable"),
+    ("spawn", "ffmpeg_spawn_failed"),
+])
+def test_recorder_launch_failure_persists_only_safe_reason(
+    monkeypatch, tmp_path, caplog, phase, reason,
+):
+    marker = "synthetic-private-rtsp-input"
+    url = f"rtsp://{marker}@camera.invalid/stream"
+    camera = SimpleNamespace(
+        id=7, store_id=3, host=None if phase == "missing_host" else "camera.invalid",
+        password_encrypted="", brand="generic", rtsp_port=554, username=None,
+        channel_number=1, rtsp_url_override=url,
+    )
+    spawn = Mock(side_effect=OSError(url))
+    monkeypatch.setattr(recorder.subprocess, "Popen", spawn)
+    monkeypatch.setattr(recorder, "_clips_root", lambda: tmp_path)
+    if phase == "build_url":
+        monkeypatch.setattr("app.utils.network.build_rtsp_url", Mock(side_effect=ValueError(url)))
+    db, redis = Mock(), Mock()
+
+    assert not _start_camera(db, redis, camera, "window", 600)
+
+    redis.set.assert_called_once_with("vg:recording:failure:7", reason, ex=24 * 3600)
+    db.add.assert_not_called()
+    assert spawn.call_count == (1 if phase == "spawn" else 0)
+    assert reason in recorder._RECORDER_FAILURE_REASONS
+    assert marker not in caplog.text
+
+
+def test_recorder_reap_failure_omits_exception_details(caplog):
+    marker = "synthetic-private-rtsp-input"
+    proc = Mock()
+    proc.communicate.side_effect = OSError(f"ffmpeg failed for rtsp://{marker}@camera.invalid")
+    redis = Mock()
+
+    _watch_recorder_exit(proc, 7, redis, "active-tracking")
+
+    redis.eval.assert_not_called()
+    assert "could not reap ffmpeg" in caplog.text
+    assert marker not in caplog.text
+
+
 def test_ffmpeg_exit_reason_never_contains_rtsp_credentials() -> None:
     stderr = (
         b"[rtsp] method DESCRIBE failed: 401 Unauthorized\n"

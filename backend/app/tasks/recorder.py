@@ -100,6 +100,8 @@ _RECORDER_FAILURE_REASONS = {
     "ffmpeg_output_einval",
     "ffmpeg_einval",
     "output_path_unavailable",
+    "source_configuration_unavailable",
+    "ffmpeg_spawn_failed",
     "unclassified",
 }
 _TRACKING_TTL_GRACE_SECONDS = 10 * 60
@@ -188,7 +190,9 @@ def _substream_url(cam) -> str | None:
             override=cam.rtsp_url_override,
         )
     except Exception as e:
-        log.warning("recorder: could not build RTSP url for cam=%s: %s", cam.id, e)
+        log.warning(
+            "recorder: could not build RTSP url for cam=%s (%s)", cam.id, type(e).__name__,
+        )
         return None
 
 
@@ -256,8 +260,8 @@ def _watch_recorder_exit(
     """Reap a recorder child and emit only credential-safe diagnostics."""
     try:
         _, stderr = proc.communicate()
-    except Exception:
-        log.exception("recorder: could not reap ffmpeg cam=%s", camera_id)
+    except Exception as exc:
+        log.warning("recorder: could not reap ffmpeg cam=%s (%s)", camera_id, type(exc).__name__)
         return
     if proc.returncode and proc.returncode > 0:
         reason = _classify_ffmpeg_exit(stderr or b"", returncode=proc.returncode)
@@ -287,6 +291,7 @@ def _start_camera(db, r, cam, window_id: str, seconds: int) -> bool:
 
     url = _substream_url(cam)
     if not url:
+        _record_failure_reason(r, cam.id, "source_configuration_unavailable")
         return False
     out_dir = _clips_root() / window_id / str(cam.store_id or 0)
     try:
@@ -315,7 +320,8 @@ def _start_camera(db, r, cam, window_id: str, seconds: int) -> bool:
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, start_new_session=True)
     except Exception as e:
-        log.warning("recorder: ffmpeg spawn failed cam=%s: %s", cam.id, e)
+        log.warning("recorder: ffmpeg spawn failed cam=%s (%s)", cam.id, type(e).__name__)
+        _record_failure_reason(r, cam.id, "ffmpeg_spawn_failed")
         return False
     tracking = json.dumps({
         "pid": proc.pid, "window_id": window_id, "path": str(out_path),
