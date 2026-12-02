@@ -114,13 +114,12 @@ def _save_jpeg(jpeg: bytes, *, store_id: int, alert_id: int, epoch_ts: int) -> s
 
 
 def _append_path(alert_id: int, path: str) -> None:
-    """Append one snapshot path to Alert.snapshot_paths. Reassigns the list
-    (SQLAlchemy JSON does not track in-place mutation) and caps at 6."""
+    """Append once under the alert row lock so parallel workers keep each capture."""
     from app.database import SessionLocal
     from app.models import Alert
     try:
         with SessionLocal() as db:
-            a = db.get(Alert, alert_id)
+            a = db.get(Alert, alert_id, populate_existing=True, with_for_update=True)
             if not a:
                 return
             paths = list(a.snapshot_paths or [])

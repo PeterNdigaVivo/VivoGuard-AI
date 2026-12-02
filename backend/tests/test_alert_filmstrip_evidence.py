@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -8,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import Base
-from app.models import Camera, RecordingClip
+from app.models import Alert, Camera, RecordingClip
 from app.tasks import alert_snapshots
 
 
@@ -124,6 +125,43 @@ def test_live_frame_must_be_close_to_the_scheduled_time(monkeypatch, task_delay,
         frames.latest_jpeg.assert_called_once_with(6, prefer_overlay=False)
     else:
         frames.latest_jpeg.assert_not_called()
+
+
+def test_filmstrip_append_preserves_a_parallel_update(monkeypatch):
+    stale = SimpleNamespace(snapshot_paths=["first.jpg"])
+    committed = SimpleNamespace(snapshot_paths=["first.jpg", "parallel.jpg"])
+    db = Mock()
+
+    def load(model, alert_id, *, populate_existing=False, with_for_update=False):
+        assert model is Alert
+        assert alert_id == 11
+        return committed if populate_existing and with_for_update else stale
+
+    db.get.side_effect = load
+    monkeypatch.setattr("app.database.SessionLocal", lambda: nullcontext(db))
+
+    alert_snapshots._append_path(11, "later.jpg")
+
+    assert committed.snapshot_paths == ["first.jpg", "parallel.jpg", "later.jpg"]
+    assert stale.snapshot_paths == ["first.jpg"]
+    db.commit.assert_called_once_with()
+
+
+@pytest.mark.parametrize(("paths", "incoming"), [
+    (["first.jpg"], "first.jpg"),
+    ([f"{index}.jpg" for index in range(alert_snapshots.MAX_SNAPSHOTS)], "extra.jpg"),
+])
+def test_filmstrip_locked_append_preserves_deduplication_and_limit(monkeypatch, paths, incoming):
+    row = SimpleNamespace(snapshot_paths=paths.copy())
+    db = Mock()
+    db.get.return_value = row
+    monkeypatch.setattr("app.database.SessionLocal", lambda: nullcontext(db))
+
+    alert_snapshots._append_path(11, incoming)
+
+    db.get.assert_called_once_with(Alert, 11, populate_existing=True, with_for_update=True)
+    db.commit.assert_not_called()
+    assert row.snapshot_paths == paths
 
 
 def test_post_event_frame_prefers_recorded_footage(monkeypatch):
