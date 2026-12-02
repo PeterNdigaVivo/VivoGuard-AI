@@ -1,5 +1,7 @@
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -58,11 +60,15 @@ def test_generate_recall_batch_is_reproducible_and_queues_extraction(
     Base.metadata.create_all(engine)
     with Session(engine) as db:
         store, camera, users = _base(db)
-        recording = tmp_path / "recording.mp4"
+        monkeypatch.setattr("app.api.operations.settings.recordings_dir", str(tmp_path))
+        window = "20261202_1400"
+        source_dir = tmp_path / "clips" / window / str(store.id)
+        source_dir.mkdir(parents=True)
+        recording = source_dir / f"{camera.id}.mp4"
         recording.write_bytes(b"retained-video-placeholder")
         started = datetime.now(timezone.utc) - timedelta(minutes=10)
         db.add(RecordingClip(
-            camera_id=camera.id, store_id=store.id, window_id="test",
+            camera_id=camera.id, store_id=store.id, window_id=window,
             file_path=str(recording), started_at=started,
             ended_at=started + timedelta(minutes=5), status="completed",
         ))
@@ -72,8 +78,16 @@ def test_generate_recall_batch_is_reproducible_and_queues_extraction(
             "app.tasks.operations_assurance.extract_recall_sample.delay",
             lambda case_id: queued.append(case_id),
         )
-        monkeypatch.setattr("app.api.operations._media_duration_seconds",
-                            lambda _path, _timeout=5: 300)
+        probe = Mock(return_value=300)
+        monkeypatch.setattr("app.api.operations._media_duration_seconds", probe)
+        other_camera_file = source_dir / f"{camera.id + 1}.mp4"
+        other_camera_file.write_bytes(b"wrong camera")
+        db.add(RecordingClip(
+            camera_id=camera.id, store_id=store.id, window_id=window,
+            file_path=str(other_camera_file), started_at=started,
+            ended_at=started + timedelta(minutes=5), status="completed",
+        ))
+        db.commit()
 
         result = generate_recall_samples(
             RecallSampleBatchIn(sample_count=1, duration_seconds=30,
@@ -85,8 +99,11 @@ def test_generate_recall_batch_is_reproducible_and_queues_extraction(
         assert result["created"] == 1
         assert queued == [case.id]
         assert case.evidence["seed_hash"] == result["seed_hash"]
-        assert "recording.mp4" not in str(case.evidence)
+        assert str(recording) not in str(case.evidence)
+        assert probe.call_args.args[0] == str(recording)
         assert case.status == "pending_evidence"
+        assert case.store_id == store.id
+        assert case.camera_id == camera.id
 
         repeated = generate_recall_samples(
             RecallSampleBatchIn(sample_count=1, duration_seconds=30,
@@ -98,10 +115,10 @@ def test_generate_recall_batch_is_reproducible_and_queues_extraction(
         assert repeated["case_ids"] == [case.id]
 
         case.status = "evidence_unavailable"
-        second_recording = tmp_path / "recording-2.mp4"
+        second_recording = source_dir / f"{camera.id}_retry.mp4"
         second_recording.write_bytes(b"second-retained-video-placeholder")
         db.add(RecordingClip(
-            camera_id=camera.id, store_id=store.id, window_id="test-2",
+            camera_id=camera.id, store_id=store.id, window_id=window,
             file_path=str(second_recording), started_at=started - timedelta(minutes=5),
             ended_at=started, status="completed",
         ))
@@ -161,14 +178,16 @@ def test_recall_extraction_writes_only_to_bounded_review_directory(
     Base.metadata.create_all(engine)
     recordings = tmp_path / "recordings"
     recordings.mkdir()
-    source = recordings / "source.mp4"
-    source.write_bytes(b"source")
     monkeypatch.setattr("app.tasks.operations_assurance.settings.recordings_dir",
                         str(recordings))
     with Session(engine) as db:
         store, camera, _users = _base(db)
+        window = "20261202_1400"
+        source = recordings / "clips" / window / str(store.id) / f"{camera.id}_attempt.mp4"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"source")
         clip = RecordingClip(
-            camera_id=camera.id, store_id=store.id, window_id="extract",
+            camera_id=camera.id, store_id=store.id, window_id=window,
             file_path=str(source), started_at=datetime.now(timezone.utc),
             status="recording",
         )
@@ -190,7 +209,6 @@ def test_recall_extraction_writes_only_to_bounded_review_directory(
             return SimpleNamespace(returncode=0, stdout=reported_duration)
         encodes.append(command)
         output = command[-1]
-        from pathlib import Path
         Path(output).write_bytes(b"bounded-sample")
         return SimpleNamespace(returncode=0)
 
@@ -235,6 +253,37 @@ def test_recall_extraction_writes_only_to_bounded_review_directory(
         assert db.query(GovernanceAuditLog).filter_by(action="recall_sample.extracted").count() == 1
     assert len(encodes) == 1
     assert published.read_bytes() == b"bounded-sample"
+
+
+@pytest.mark.parametrize("mismatch", ["file_name", "case_camera", "case_store"])
+def test_recall_extraction_rejects_unbound_recording(tmp_path, monkeypatch, mismatch):
+    monkeypatch.setattr("app.tasks.operations_assurance.settings.recordings_dir", str(tmp_path))
+    window = "20261202_1400"
+    source = tmp_path / "clips" / window / "3" / ("8.mp4" if mismatch == "file_name" else "7.mp4")
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"synthetic recorded footage")
+    recording = SimpleNamespace(
+        id=1, window_id=window, camera_id=7, store_id=3, file_path=str(source),
+        status="completed",
+    )
+    case = SimpleNamespace(
+        id=11, status="pending_evidence", case_type="recall_sample",
+        camera_id=8 if mismatch == "case_camera" else 7,
+        store_id=4 if mismatch == "case_store" else 3,
+        evidence={"recording_clip_id": recording.id, "extraction_status": "queued"},
+    )
+    db = Mock()
+    db.get.side_effect = [case, recording]
+    monkeypatch.setattr("app.tasks.operations_assurance.SessionLocal", lambda: nullcontext(db))
+    encode = Mock()
+    monkeypatch.setattr("app.tasks.operations_assurance.subprocess.run", encode)
+
+    extract_recall_sample.run(case.id)
+
+    encode.assert_not_called()
+    db.commit.assert_called_once_with()
+    assert case.evidence["extraction_status"] == "source_unavailable"
+    assert case.status == "evidence_unavailable"
 
 
 @pytest.mark.parametrize("scenario", ["legacy", "verified", "changed", "invalid_digest", "alias"])

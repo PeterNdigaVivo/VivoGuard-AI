@@ -16,7 +16,8 @@ from app.operations.assurance import (
 from app.tasks.celery_app import celery_app
 from app.config import settings
 from app.utils.evidence_files import (
-    encoded_video_duration_seconds, evidence_sha256, resolve_recall_sample_path,
+    encoded_video_duration_seconds, evidence_file_available, evidence_sha256,
+    resolve_recall_sample_path, resolve_recording_source,
 )
 
 log = logging.getLogger(__name__)
@@ -96,11 +97,13 @@ def extract_recall_sample(case_id: int):
         if evidence.get("extraction_status") != "queued":
             return
         clip = db.get(RecordingClip, evidence.get("recording_clip_id"))
-        recordings_root = Path(settings.recordings_dir).resolve()
-        source = Path(clip.file_path).resolve() if clip and clip.file_path else None
+        source = resolve_recording_source(clip, recordings_dir=settings.recordings_dir)
         out = resolve_recall_sample_path(case.id, recordings_dir=settings.recordings_dir)
-        if (source is None or not source.is_file()
-                or recordings_root not in source.parents or out is None):
+        if (
+            source is None or not evidence_file_available(str(source)) or out is None
+            or clip.camera_id != case.camera_id or clip.store_id != case.store_id
+            or clip.status not in {"recording", "completed"}
+        ):
             evidence["extraction_status"] = "source_unavailable"
             case.evidence = evidence
             case.status = "evidence_unavailable"

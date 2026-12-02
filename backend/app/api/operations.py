@@ -5,7 +5,6 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
-from pathlib import Path
 import random
 import subprocess
 import time
@@ -34,6 +33,7 @@ from app.operations.assurance import (
 from app.simulation.runner import missing_feedback_fields
 from app.utils.evidence_files import (
     evidence_digest_matches, evidence_file_available, resolve_recall_sample_path,
+    resolve_recording_source,
 )
 
 router = APIRouter(prefix="/operations", tags=["operations-assurance"])
@@ -535,7 +535,7 @@ def generate_recall_samples(
     """Create a reproducible, blind random-footage recall batch."""
     if body.store_id is not None and not db.get(Store, body.store_id):
         raise HTTPException(404, "store not found")
-    q = (db.query(RecordingClip, Camera)
+    q = (db.query(RecordingClip)
          .join(Camera, Camera.id == RecordingClip.camera_id)
          .filter(RecordingClip.file_path.is_not(None),
                  RecordingClip.status.in_(("recording", "completed")),
@@ -543,12 +543,13 @@ def generate_recall_samples(
                  Camera.ai_enabled == True))  # noqa: E712
     if body.store_id is not None:
         q = q.filter(RecordingClip.store_id == body.store_id)
-    candidates = q.order_by(RecordingClip.started_at.desc(),
+    recordings = q.order_by(RecordingClip.started_at.desc(),
                             RecordingClip.id.desc()).limit(1000).all()
-    # The API shares the recordings volume. Reject stale database rows before
-    # creating work that a reviewer could never open.
-    candidates = [(clip, camera) for clip, camera in candidates
-                  if clip.file_path and Path(clip.file_path).is_file()]
+    candidates = []
+    for clip in recordings:
+        source = resolve_recording_source(clip, recordings_dir=settings.recordings_dir)
+        if source is not None and evidence_file_available(str(source)):
+            candidates.append((clip, source))
     if not candidates:
         raise HTTPException(409, "no retained recording footage is available")
 
@@ -559,7 +560,7 @@ def generate_recall_samples(
     probe_deadline = time.monotonic() + 25
     selected: list[AssuranceCase] = []
     created: list[AssuranceCase] = []
-    for clip, camera in candidates:
+    for clip, source in candidates:
         if len(selected) >= body.sample_count:
             break
         started = _as_utc(clip.started_at)
@@ -569,7 +570,7 @@ def generate_recall_samples(
         if remaining_probe_time <= 0:
             break
         playable_duration = _media_duration_seconds(
-            clip.file_path, min(5, remaining_probe_time))
+            str(source), min(5, remaining_probe_time))
         if playable_duration is None:
             continue
         available = min(database_duration, playable_duration)
@@ -580,18 +581,19 @@ def generate_recall_samples(
         existing = (db.query(AssuranceCase)
                     .filter(AssuranceCase.dedup_key == dedup_key).one_or_none())
         if existing:
-            if existing.status == "evidence_unavailable":
-                # A reproducible seed must not count a failed source as a
-                # usable review sample. Continue deterministically to the next
-                # playable window instead.
+            if (
+                existing.status == "evidence_unavailable"
+                or existing.camera_id != clip.camera_id or existing.store_id != clip.store_id
+            ):
+                # Continue to the next window when the prior case cannot use this source.
                 continue
             selected.append(existing)
             continue
         sample_start = started + timedelta(seconds=offset)
         case = AssuranceCase(
             dedup_key=dedup_key, case_type="recall_sample", severity="medium",
-            status="pending_evidence", store_id=camera.store_id,
-            camera_id=camera.id, title="Blind random-footage recall sample",
+            status="pending_evidence", store_id=clip.store_id,
+            camera_id=clip.camera_id, title="Blind random-footage recall sample",
             description=("Review the retained clip for target events without "
                          "checking the alert history first."),
             evidence={

@@ -1,9 +1,13 @@
 """Shared checks for local evidence files."""
 import hashlib
 import math
+import re
 import subprocess
 from pathlib import Path
 from stat import S_ISREG
+
+
+RECORDING_WINDOW_ID = re.compile(r"[0-9]{8}_[0-9]{4}")
 
 
 def evidence_sha256(path: Path) -> str:
@@ -59,6 +63,26 @@ def alert_clip_file(
     if resolved is None or not evidence_file_available(str(resolved)):
         return None
     return resolved if evidence_digest_matches(resolved, expected_sha256) else None
+
+
+def resolve_recording_source(clip, *, recordings_dir: str) -> Path | None:
+    """Resolve a recorder file in the window and store owned by its source row."""
+    if not clip or not clip.file_path or not RECORDING_WINDOW_ID.fullmatch(clip.window_id or ""):
+        return None
+    try:
+        directory = Path(recordings_dir).resolve() / "clips" / clip.window_id / str(clip.store_id or 0)
+        recorded_path = Path(clip.file_path)
+        source = recorded_path.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    # Earlier recorders used the camera ID alone or added their own attempt
+    # suffix. All recorder filenames start with the ID and end in .mp4.
+    if (
+        source != directory / recorded_path.name or source.suffix != ".mp4"
+        or source.stem.partition("_")[0] != str(clip.camera_id)
+    ):
+        return None
+    return source
 
 
 def resolve_recall_sample_path(case_id: int, *, recordings_dir: str) -> Path | None:
