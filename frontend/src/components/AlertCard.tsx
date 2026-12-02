@@ -828,7 +828,7 @@ export function AlertCard({ alert: incoming, groupCount, groupLast, groupUnresol
                   <div className="text-sm text-slate-600">
                     {clipPlayError
                       ? 'This clip couldn’t be played in the browser.'
-                      : 'Couldn’t load the clip — it may have expired (clips are kept 48h).'}
+                      : 'The recorded clip is unavailable.'}
                     {alert.camera_id && (
                       <> <Link to="/live" onClick={() => setClipModal(false)}
                                className="text-sky-600 hover:underline">Open live view →</Link></>
@@ -870,10 +870,9 @@ export function AlertCard({ alert: incoming, groupCount, groupLast, groupUnresol
                 </div>
                 <div className="text-sm text-slate-600 mb-4">
                   {(alert.snapshot_count ?? 0) > 0
-                    ? `No continuous recording was captured, but ${alert.snapshot_count} incident `
-                      + `snapshot${alert.snapshot_count === 1 ? '' : 's'} can still be reviewed.`
-                    : 'No recording was captured for this alert (recording runs on key '
-                      + 'cameras during business hours). You can watch the live feed instead.'}
+                    ? `You can still review ${alert.snapshot_count} incident `
+                      + `snapshot${alert.snapshot_count === 1 ? '' : 's'}.`
+                    : 'You can open the live feed to check the current view.'}
                 </div>
                 <div className="flex justify-end gap-2">
                   <button onClick={() => setClipModal(false)}

@@ -40,13 +40,21 @@ def resolve_alert_clip_path(
 
 
 def alert_clip_file(
-    path: object, *, alert_id: int, recordings_dir: str,
+    path: object, *, alert_id: int, recordings_dir: str, expected_sha256: object = None,
 ) -> Path | None:
-    """Resolve the clip written by the recorder for this alert ID."""
+    """Resolve the alert's recorder clip and verify the digest when supplied."""
     resolved = resolve_alert_clip_path(path, alert_id=alert_id, recordings_dir=recordings_dir)
-    if resolved is not None and evidence_file_available(str(resolved)):
-        return resolved
-    return None
+    if resolved is None or not evidence_file_available(str(resolved)):
+        return None
+    if expected_sha256 is not None:
+        if not isinstance(expected_sha256, str) or len(expected_sha256) != 64:
+            return None
+        try:
+            if evidence_sha256(resolved) != expected_sha256.lower():
+                return None
+        except OSError:
+            return None
+    return resolved
 
 
 def alert_snapshot_file(

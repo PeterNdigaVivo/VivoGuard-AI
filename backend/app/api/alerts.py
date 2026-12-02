@@ -22,7 +22,7 @@ from app.database import get_db
 from app.deps import get_current_user, require_role
 from app.models import Alert, Camera, DetectionEvent, User, Zone
 from app.schemas.alert import AlertActionOut, AlertNoteIn, AlertOut
-from app.utils.evidence_files import alert_clip_file, alert_snapshot_file, evidence_sha256
+from app.utils.evidence_files import alert_clip_file, alert_snapshot_file
 
 router = APIRouter(prefix="/alerts", tags=["alerts"])
 
@@ -1046,7 +1046,7 @@ def _time_range(event: DetectionEvent, store) -> str | None:
 
 def _to_alert_out(alert: Alert, event: DetectionEvent,
                   camera: Camera | None, zone: Zone | None,
-                  store=None) -> AlertOut:
+                  store=None, *, verify_clip: bool = False) -> AlertOut:
     item = AlertOut.model_validate(alert)
     extra = event.extra or {}
     item.scope          = str(extra.get("scope") or "camera")
@@ -1099,14 +1099,17 @@ def _to_alert_out(alert: Alert, event: DetectionEvent,
     sp = list(alert.snapshot_paths or [])
     item.snapshot_paths  = sp or None
     item.snapshot_count  = len(sp) or None
-    # Recorded clip (if the recorder extracted one for this alert). We only
-    # expose the URL — the path stays server-side.
+    # The list checks the file cheaply. A single alert's detail verifies a recorded digest.
+    recorded_path = extra.get("alert_clip_path")
     has_clip = alert_clip_file(
-        extra.get("alert_clip_path"), alert_id=alert.id, recordings_dir=settings.recordings_dir,
+        recorded_path, alert_id=alert.id, recordings_dir=settings.recordings_dir,
+        expected_sha256=extra.get("alert_clip_sha256") if verify_clip else None,
     ) is not None
     item.clip_url = f"/api/alerts/{alert.id}/clip" if has_clip else None
     if has_clip:
         item.clip_status = "ready"
+    elif verify_clip and recorded_path:
+        item.clip_status = "unavailable"
     else:
         created_at = alert.created_at
         if created_at and created_at.tzinfo is None:
@@ -1522,7 +1525,7 @@ def get_alert(alert_id: int, db: Session = Depends(get_db),
     cam = db.get(Camera, ev.camera_id) if ev.camera_id else None
     zone = db.get(Zone, ev.zone_id) if ev.zone_id else None
     store = db.get(_Store, cam.store_id) if (cam and cam.store_id) else None
-    return _to_alert_out(a, ev, cam, zone, store)
+    return _to_alert_out(a, ev, cam, zone, store, verify_clip=True)
 
 
 @router.post("/{alert_id}/confirm", response_model=AlertActionOut)
@@ -1684,22 +1687,10 @@ def alert_clip(alert_id: int, db: Session = Depends(get_db),
     extra = (ev.extra or {}) if ev else {}
     path = alert_clip_file(
         extra.get("alert_clip_path"), alert_id=a.id, recordings_dir=settings.recordings_dir,
+        expected_sha256=extra.get("alert_clip_sha256"),
     )
     if path is None:
         raise HTTPException(404, "clip not available")
-
-    expected_digest = extra.get("alert_clip_sha256")
-    if expected_digest is not None:
-        try:
-            verified = (
-                isinstance(expected_digest, str)
-                and len(expected_digest) == 64
-                and evidence_sha256(path) == expected_digest.lower()
-            )
-        except OSError:
-            verified = False
-        if not verified:
-            raise HTTPException(404, "clip not available")
 
     return FileResponse(str(path), media_type="video/mp4",
                         filename=f"alert_{alert_id}.mp4")

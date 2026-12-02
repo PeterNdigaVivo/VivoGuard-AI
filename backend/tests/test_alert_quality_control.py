@@ -8,7 +8,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.config import settings
 from app.database import Base
-from app.api.alerts import _to_alert_out, alert_clip, alerts_summary, resolve_all
+from app.api.alerts import _to_alert_out, alert_clip, alerts_summary, get_alert, resolve_all
 from app.models import (
     Alert, AlertQualityControl, AlertReviewDecision, AssuranceCase, Camera,
     DetectionEvent, RecordingClip, User,
@@ -159,6 +159,7 @@ def test_alert_feed_and_playback_agree_on_clip_availability(db, tmp_path, monkey
         response = alert_clip(alert.id, db=db, _u=None)
         assert response.path == str(clip.resolve())
         assert response.media_type == "video/mp4"
+        assert get_alert(alert.id, db=db, _u=None).clip_status == "ready"
     else:
         assert item.clip_url is None
         assert item.clip_status == "unavailable"
@@ -166,10 +167,10 @@ def test_alert_feed_and_playback_agree_on_clip_availability(db, tmp_path, monkey
             alert_clip(alert.id, db=db, _u=None)
         assert exc.value.status_code == 404
 
-def test_alert_playback_checks_the_recorded_clip_digest(db, tmp_path, monkeypatch):
+def test_alert_details_and_playback_check_the_recorded_clip_digest(db, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
     camera = _camera(db)
-    alert, event = _alert(db, camera, age_minutes=10)
+    alert, event = _alert(db, camera)
     directory = tmp_path / "alert_clips"
     directory.mkdir()
     clip = directory / f"{alert.id}.mp4"
@@ -186,8 +187,14 @@ def test_alert_playback_checks_the_recorded_clip_digest(db, tmp_path, monkeypatc
 
     assert response.path == str(clip.resolve())
     assert response.headers["accept-ranges"] == "bytes"
+    assert get_alert(alert.id, db=db, _u=None).clip_status == "ready"
 
     clip.write_bytes(replacement)
+    # The bulk feed avoids hashing every listed video.
+    assert _to_alert_out(alert, event, camera, None).clip_status == "ready"
+    detail = get_alert(alert.id, db=db, _u=None)
+    assert detail.clip_status == "unavailable"
+    assert detail.clip_url is None
     with pytest.raises(HTTPException) as exc:
         alert_clip(alert.id, db=db, _u=None)
     assert exc.value.status_code == 404
