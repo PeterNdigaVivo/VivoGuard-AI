@@ -8,6 +8,10 @@
 # =====================================================================
 name: vivoguard
 
+# The deployment script sets this from the verified Git checkout.
+x-release-image-labels: &release-image-labels
+  org.opencontainers.image.revision: "${VIVOGUARD_RELEASE_REVISION:-}"
+
 # --- Reusable env block ---------------------------------------------------
 x-app-env: &app-env
   # System clock — every container reads this at startup. EAT (UTC+3)
@@ -193,6 +197,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile.api
+      labels: *release-image-labels
     image: vivoguard/api:latest
     restart: unless-stopped
     environment: *app-env
@@ -227,6 +232,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile.worker
+      labels: *release-image-labels
       args:
         GPU_BACKEND: ${GPU_BACKEND:-cpu}
     image: vivoguard/worker:latest
@@ -269,6 +275,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile.worker
+      labels: *release-image-labels
       args:
         GPU_BACKEND: ${GPU_BACKEND:-cpu}
     image: vivoguard/worker:latest
@@ -299,6 +306,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile.worker
+      labels: *release-image-labels
       args:
         GPU_BACKEND: ${GPU_BACKEND:-cpu}
     image: vivoguard/worker:latest
@@ -328,6 +336,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile.worker
+      labels: *release-image-labels
       args:
         GPU_BACKEND: ${GPU_BACKEND:-cpu}
     image: vivoguard/worker:latest
@@ -357,6 +366,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile.worker
+      labels: *release-image-labels
       args:
         GPU_BACKEND: ${GPU_BACKEND:-cpu}
     image: vivoguard/worker:latest
@@ -387,6 +397,7 @@ services:
       # inheriting stale app.* code from a previously built api:latest image.
       context: .
       dockerfile: streamer/Dockerfile
+      labels: *release-image-labels
     image: vivoguard/streamer:latest
     restart: unless-stopped
     environment:
@@ -406,6 +417,7 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      labels: *release-image-labels
     image: vivoguard/frontend:latest
     container_name: vivoguard-frontend
     restart: unless-stopped

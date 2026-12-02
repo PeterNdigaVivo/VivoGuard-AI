@@ -96,12 +96,74 @@ def test_verify_running_release_rejects_stale_source_on_second_streamer(source):
     assert f"streamer source mismatch ({source})" in result.stderr
 
 
+REVISION_STUB = DOCKER_STUB.replace(
+    "    exec:*)",
+    r"""    container:inspect)
+      case "$5" in
+        frontend-1)
+          if [ "$VERIFY_SCENARIO" = "stale_frontend" ]; then
+            printf 'sha256:%064d\n' 1
+          else
+            printf 'sha256:%064d\n' 2
+          fi ;;
+        recorder-2)
+          if [ "$VERIFY_SCENARIO" = "unlabeled_replica" ]; then
+            printf 'sha256:%064d\n' 3
+          else
+            printf 'sha256:%064d\n' 2
+          fi ;;
+        worker-training-1)
+          if [ "$VERIFY_SCENARIO" = "missing_worker_image" ]; then
+            printf 'sha256:%064d\n' 4
+          else
+            printf 'sha256:%064d\n' 2
+          fi ;;
+        *) printf 'sha256:%064d\n' 2 ;;
+      esac ;;
+    image:inspect)
+      case "$5" in
+        "$(printf 'sha256:%064d' 1)") printf '%040d\n' 1 ;;
+        "$(printf 'sha256:%064d' 2)") git rev-parse HEAD ;;
+        "$(printf 'sha256:%064d' 3)") printf '\n' ;;
+        *) return 1 ;;
+      esac ;;
+    exec:*)""",
+).replace(
+    "bash scripts/verify-release-sources.sh",
+    'bash scripts/verify-release-sources.sh "$(git rev-parse HEAD)" frontend worker-training recorder',
+)
+
+
+@pytest.mark.parametrize(("scenario", "success", "message"), [
+    ("match", True, "Verified running application image revisions"),
+    ("stale_frontend", False, "frontend image revision does not match"),
+    ("unlabeled_replica", False, "recorder image revision does not match"),
+    ("missing_worker_image", False, "cannot read the running image revision for worker-training"),
+])
+def test_deploy_verifies_actual_image_revisions(scenario, success, message):
+    if BASH is None or not Path(BASH).is_file():
+        pytest.skip("Bash is required by the Compose deployment scripts")
+
+    result = subprocess.run(
+        [str(BASH), "-c", REVISION_STUB],
+        cwd=ROOT,
+        env={**os.environ, "VERIFY_SCENARIO": scenario, "STALE_STREAMER_SOURCE": ""},
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+    assert (result.returncode == 0) is success
+    assert message in result.stdout + result.stderr
+
+
 def test_deploy_verifies_running_sources_after_container_replacement():
     script = (ROOT / "scripts" / "deploy.sh").read_text(encoding="utf-8")
 
     assert (
         script.index("docker compose restart nginx")
-        < script.index('bash scripts/verify-release-sources.sh "$release_revision"')
+        < script.index('bash scripts/verify-release-sources.sh "$release_revision" "${app_services[@]}"')
         < script.index("Deploy complete.")
     )
 
@@ -192,4 +254,9 @@ def test_deploy_pins_rollback_images_before_building_or_migrating():
         script.index('bash scripts/pin-rollback-images.sh "${app_services[@]}"')
         < script.index("docker compose build api")
         < script.index("alembic upgrade head")
+    )
+    assert (
+        script.index("application build inputs differ from Git HEAD")
+        < script.index('export VIVOGUARD_RELEASE_REVISION="$release_revision"')
+        < script.index("docker compose build api")
     )

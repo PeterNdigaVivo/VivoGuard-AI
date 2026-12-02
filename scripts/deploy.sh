@@ -48,6 +48,12 @@ fi
 # 3. Build images. Build every named application service explicitly so a new
 # queue/worker cannot be omitted from a release by an obsolete service alias.
 release_revision=$(git rev-parse --verify HEAD)
+build_changes=$(git status --porcelain=v1 --untracked-files=all -- backend frontend streamer 'docker-compose*.yml')
+if [ -n "$build_changes" ]; then
+  echo "Release preflight failed: application build inputs differ from Git HEAD" >&2
+  exit 1
+fi
+export VIVOGUARD_RELEASE_REVISION="$release_revision"
 app_services=(api streamer worker-inference worker-alerts worker-training recorder frontend)
 bash scripts/verify-release-ancestry.sh "$release_revision" "${app_services[@]}"
 bash scripts/pin-rollback-images.sh "${app_services[@]}"
@@ -84,7 +90,7 @@ docker compose up -d
 INFERENCE_RECOVERY_AFTER=$(date +%s)
 docker compose restart nginx
 
-bash scripts/verify-release-sources.sh "$release_revision"
+bash scripts/verify-release-sources.sh "$release_revision" "${app_services[@]}"
 
 echo "→ waiting for API health"
 for i in $(seq 1 60); do

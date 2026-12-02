@@ -22,6 +22,11 @@ git() {
         printf 'cccccccccccccccccccccccccccccccccccccccc\n'
       fi
       ;;
+    status)
+      if [ "$SCENARIO" = dirty_build ]; then
+        printf '?? frontend/changed-source.ts\n'
+      fi
+      ;;
     cat-file)
       [ "$2" = -e ] || return 2
       [ "$SCENARIO:$3" != "local_missing:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb^{commit}" ]
@@ -107,7 +112,11 @@ def test_release_preflight_checks_live_revisions(scenario, success, diagnostic):
         assert "checked " + "b" * 40 not in result.stdout
 
 
-def test_deploy_preflight_blocks_a_streamer_release_missing_from_history():
+@pytest.mark.parametrize(("scenario", "reason"), [
+    ("streamer_missing", "streamer revision " + "b" * 40 + " is absent"),
+    ("dirty_build", "application build inputs differ from Git HEAD"),
+])
+def test_deploy_preflight_refuses_unverified_build_inputs(scenario, reason):
     if BASH is None or not Path(BASH).is_file():
         pytest.skip("Bash is required by the Compose deployment scripts")
 
@@ -118,7 +127,7 @@ def test_deploy_preflight_blocks_a_streamer_release_missing_from_history():
     result = subprocess.run(
         [str(BASH), "-c", "set -euo pipefail\n" + STUB + preflight],
         cwd=ROOT,
-        env={**os.environ, "SCENARIO": "streamer_missing"},
+        env={**os.environ, "SCENARIO": scenario},
         capture_output=True,
         text=True,
         timeout=20,
@@ -126,7 +135,10 @@ def test_deploy_preflight_blocks_a_streamer_release_missing_from_history():
     )
 
     assert result.returncode == 1
-    assert "streamer revision " + "b" * 40 + " is absent" in result.stderr
+    assert reason in result.stderr
+    if scenario == "dirty_build":
+        assert "frontend/changed-source.ts" not in result.stderr
+        assert "checked" not in result.stdout
 
 
 def test_deploy_checks_release_ancestry_before_building_or_migrating():
