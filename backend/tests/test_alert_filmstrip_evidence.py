@@ -1,3 +1,4 @@
+import os
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -9,8 +10,76 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import Base
-from app.models import Alert, Camera, RecordingClip
-from app.tasks import alert_snapshots
+from app.models import Alert, Camera, DetectionEvent, RecordingClip
+from app.tasks import alert_snapshots, alerting
+
+
+def test_filmstrips_follow_their_own_retention(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr("app.database.SessionLocal", lambda: Session(engine))
+    now = datetime.now(timezone.utc)
+    cases = [
+        ("checkout_dwell", "checkout_snaps/alerts", 36, None, False),
+        ("checkout_dwell", "checkout_snaps/alerts", 23, None, True),
+        ("intrusion", "alert_snaps/8", 36, None, True),
+        ("intrusion", "after_hours_snaps/8", 36, "after_hours_intrusion", True),
+    ]
+    with Session(engine) as db:
+        camera = Camera(name="Filmstrip retention test", brand="generic",
+                        connection_type="lan_rtsp", host="127.0.0.1")
+        db.add(camera)
+        db.flush()
+        alerts = []
+        for detection_type, directory, age, rule, keep in cases:
+            recorded_at = now - timedelta(hours=age)
+            event = DetectionEvent(
+                camera_id=camera.id, detection_type=detection_type, timestamp=recorded_at,
+                confidence=0.9, bbox_json=[0, 0, 1, 1], extra={"rule": rule} if rule else {},
+            )
+            alert = Alert(event=event, created_at=recorded_at)
+            db.add(alert)
+            db.flush()
+            frame = tmp_path / directory / str(alert.id) / "frame.jpg"
+            frame.parent.mkdir(parents=True)
+            frame.write_bytes(b"synthetic evidence")
+            alert.snapshot_paths = [str(frame)]
+            alerts.append((alert.id, frame, keep))
+        db.commit()
+
+    alerting.prune_checkout_snapshots.run()
+
+    with Session(engine) as db:
+        for alert_id, frame, keep in alerts:
+            assert db.get(Alert, alert_id).snapshot_paths == ([str(frame)] if keep else None)
+            assert frame.exists() is keep
+
+
+    business_id, business_frame, _ = alerts[2]
+    aged_frame = business_frame.with_name("first_frame.jpg")
+    aged_frame.write_bytes(b"older frame")
+    with Session(engine) as db:
+        alert = db.get(Alert, business_id)
+        alert.snapshot_paths = [str(aged_frame), str(business_frame)]
+        db.commit()
+
+    expired_at = (now - timedelta(hours=49)).timestamp()
+    os.utime(aged_frame, (expired_at, expired_at))
+    alert_snapshots.prune_alert_snapshots.run()
+    with Session(engine) as db:
+        assert db.get(Alert, business_id).snapshot_paths == [str(aged_frame), str(business_frame)]
+    assert not aged_frame.exists()
+    assert business_frame.is_file()
+
+    os.utime(business_frame, (expired_at, expired_at))
+    alert_snapshots.prune_alert_snapshots.run()
+    with Session(engine) as db:
+        assert db.get(Alert, business_id).snapshot_paths is None
+        after_hours_id, after_hours_frame, _ = alerts[3]
+        assert db.get(Alert, after_hours_id).snapshot_paths == [str(after_hours_frame)]
+        assert after_hours_frame.is_file()
+    assert not business_frame.parent.exists()
 
 
 def test_filmstrip_save_keeps_first_published_bytes(monkeypatch, tmp_path):

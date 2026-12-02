@@ -512,18 +512,17 @@ def checkout_long_session_check() -> None:
 @celery_app.task(name="alerting.prune_checkout_snapshots",
                   ignore_result=True)
 def prune_checkout_snapshots() -> None:
-    """Delete checkout-dwell timeline snapshot files + null
-    Alert.snapshot_paths for alerts older than 24h. Per the Q4
-    spec: retention is measured from Alert.created_at. Idempotent —
-    re-running over already-pruned rows is a no-op."""
+    """Prune checkout-dwell filmstrips 24h after the alert was created."""
     from app.database import SessionLocal
-    from app.models import Alert
+    from app.models import Alert, DetectionEvent
     from app.ai.detectors.checkout_snapshots import delete_alert_folder
     cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
     with SessionLocal() as db:
         stale = (db.query(Alert)
-                   .filter(Alert.snapshot_paths.isnot(None))
-                   .filter(Alert.created_at < cutoff)
+                   .join(DetectionEvent, DetectionEvent.id == Alert.event_id)
+                   .filter(DetectionEvent.detection_type == "checkout_dwell",
+                           Alert.snapshot_paths.isnot(None),
+                           Alert.created_at < cutoff)
                    .all())
         n_files = 0
         for a in stale:

@@ -263,15 +263,31 @@ def schedule_alert_filmstrip(alert_id: int, camera_id: int, store_id: int,
 
 
 # ── retention ─────────────────────────────────────────────────────────────
+def _clear_pruned_index(directory: Path) -> None:
+    """Clear references owned by an empty business-hours filmstrip directory."""
+    from app.database import SessionLocal
+    from app.models import Alert
+
+    if not (directory.name.isdecimal() and directory.parent.name.isdecimal()):
+        return
+    with SessionLocal() as db:
+        alert = db.get(Alert, int(directory.name), with_for_update=True)
+        if not alert or not alert.snapshot_paths or any(directory.iterdir()):
+            return
+        if all(isinstance(path, str) and Path(path).parent == directory
+               for path in alert.snapshot_paths):
+            alert.snapshot_paths = None
+            db.commit()
+
+
 @celery_app.task(name="alerting.prune_alert_snapshots", ignore_result=True)
 def prune_alert_snapshots() -> None:
     """Hourly: delete filmstrip JPEGs under data/alert_snaps older than the
     retention window (default 48h) and remove the now-empty {store}/{alert}
     folders. Mirrors prune_alert_clips / prune_checkout_snapshots.
 
-    Filesystem-driven (by file mtime) rather than DB-driven: the checkout
-    pruner nulls Alert.snapshot_paths at 24h, so a query filtered on
-    snapshot_paths would miss these files and leak them. Best-effort."""
+    Filesystem-driven by file mtime so expired files are removed even
+    when a worker never added them to the alert's index. Best-effort."""
     root = _root()
     if not root.exists():
         return
@@ -292,12 +308,15 @@ def prune_alert_snapshots() -> None:
                             deleted += 1
                     except Exception:
                         pass
-                # Remove the alert folder once it's empty.
+                # Keep an empty directory for retry if clearing its index fails.
                 try:
                     if not any(alert_dir.iterdir()):
+                        _clear_pruned_index(alert_dir)
                         alert_dir.rmdir()
                 except OSError:
                     pass
+                except Exception as exc:
+                    log.warning("alert filmstrip index prune failed: %s", type(exc).__name__)
             # Remove the store folder once it's empty.
             try:
                 if not any(store_dir.iterdir()):
