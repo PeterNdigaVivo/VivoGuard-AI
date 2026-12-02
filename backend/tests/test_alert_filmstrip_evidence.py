@@ -1,9 +1,14 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 
+from app.config import settings
+from app.database import Base
+from app.models import Camera, RecordingClip
 from app.tasks import alert_snapshots
 
 
@@ -50,20 +55,43 @@ def test_pre_event_extractor_only_accepts_successful_ffmpeg_output(
     monkeypatch, tmp_path, exit_code, output, expected,
 ):
     when = datetime(2026, 8, 25, 9, tzinfo=timezone.utc)
-    source = tmp_path / "recording.mp4"
-    source.write_bytes(b"recorded fixture")
-    clip = SimpleNamespace(started_at=when - timedelta(seconds=15), file_path=str(source))
-    db = MagicMock()
-    query = db.__enter__.return_value.query.return_value
-    query.filter.return_value.order_by.return_value.first.return_value = clip
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    directory = tmp_path / "clips" / "20260825_0700" / "0"
+    directory.mkdir(parents=True)
+    with Session(engine) as db:
+        camera = Camera(name="Filmstrip test camera", brand="generic",
+                        connection_type="lan_rtsp", host="127.0.0.1")
+        db.add(camera)
+        db.flush()
+        camera_id = camera.id
+        source = directory / f"{camera_id}.mp4"
+        wrong_camera_source = directory / f"{camera_id + 1}.mp4"
+        expired_source = directory / f"{camera_id}_expired.mp4"
+        for path in (source, wrong_camera_source, expired_source):
+            path.write_bytes(b"synthetic recording")
+        for path, started, ended in (
+            (source, when - timedelta(seconds=15), when + timedelta(seconds=1)),
+            (wrong_camera_source, when - timedelta(seconds=10), None),
+            (expired_source, when - timedelta(seconds=5), when - timedelta(seconds=1)),
+        ):
+            db.add(RecordingClip(
+                camera_id=camera_id, window_id="20260825_0700",
+                file_path=str(path), started_at=started, ended_at=ended,
+                status="completed" if ended is not None else "recording",
+            ))
+        db.commit()
+
     encode = Mock(return_value=SimpleNamespace(returncode=exit_code, stdout=output))
-    monkeypatch.setattr("app.database.SessionLocal", lambda: db)
+    monkeypatch.setattr("app.database.SessionLocal", lambda: Session(engine))
     monkeypatch.setattr(alert_snapshots.subprocess, "run", encode)
 
-    assert alert_snapshots._extract_recording_frame(6, when) == expected
+    assert alert_snapshots._extract_recording_frame(camera_id, when) == expected
 
     args = encode.call_args.args[0]
     assert args[args.index("-ss") + 1] == "15"
+    assert args[args.index("-i") + 1] == str(source)
     assert args[-1] == "pipe:1"
     assert encode.call_args.kwargs["stdout"] == alert_snapshots.subprocess.PIPE
 

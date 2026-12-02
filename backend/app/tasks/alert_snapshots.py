@@ -15,8 +15,8 @@ The timeline is per-type (FILMSTRIP_TIMELINES). shop_open_close overrides it
 with the Yaya 9:13 door-opening sequence — [-30s][-15s][-5s][0s][+5s][+15s] —
 so the strip shows the person approaching, opening the door, and entering.
 
-Snapshot 1 (-10s): extracted from the camera's ACTIVE recording file at
-(alert_time - 10s), when footage is available.
+Snapshot 1 (-10s): extracted from retained recording footage covering
+(alert_time - 10s), when available.
 The event and post-event frames prefer recorded footage. Live frames must be
 near their targets. The post-event frames are collected by
 `capture_filmstrip_frame` scheduled from the event time (30/60/90/120s).
@@ -39,6 +39,7 @@ from zoneinfo import ZoneInfo
 
 from app.config import settings
 from app.tasks.celery_app import celery_app
+from app.utils.evidence_files import resolve_recording_source
 
 log = logging.getLogger(__name__)
 
@@ -153,28 +154,21 @@ def _redis_frame(camera_id: int, target: datetime) -> bytes | None:
 
 
 def _extract_recording_frame(camera_id: int, target_dt: datetime) -> bytes | None:
-    """Pull a single JPEG at `target_dt` from the camera's ACTIVE recording
-    window, if one is running. Return None when the recording or frame is
-    unavailable."""
+    """Pull a JPEG from an active or retained recording covering the target."""
     from app.database import SessionLocal
-    from app.models import RecordingClip
+    from app.tasks.recorder import _first_covering_recording
     try:
         with SessionLocal() as db:
-            clip = (db.query(RecordingClip)
-                      .filter(RecordingClip.camera_id == camera_id,
-                              RecordingClip.status == "recording",
-                              RecordingClip.started_at <= target_dt)
-                      .order_by(RecordingClip.started_at.desc())
-                      .first())
-            if not clip or not clip.file_path or not Path(clip.file_path).exists():
+            clip = _first_covering_recording(db, (camera_id,), target_dt)
+            source = resolve_recording_source(clip, recordings_dir=settings.recordings_dir)
+            if source is None:
                 return None
             started = clip.started_at
-            file_path = clip.file_path
         if started.tzinfo is None:
             started = started.replace(tzinfo=timezone.utc)
         offset = max(0, int((target_dt - started).total_seconds()))
         cmd = ["ffmpeg", "-nostdin", "-loglevel", "error",
-               "-ss", str(offset), "-i", file_path, "-frames:v", "1",
+               "-ss", str(offset), "-i", str(source), "-frames:v", "1",
                "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "pipe:1"]
         result = subprocess.run(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30,
@@ -182,7 +176,7 @@ def _extract_recording_frame(camera_id: int, target_dt: datetime) -> bytes | Non
         if result.returncode == 0:
             return result.stdout or None
     except Exception as exc:
-        log.warning("alert filmstrip pre-frame extract failed cam=%s: %s",
+        log.warning("alert filmstrip recording frame extract failed cam=%s: %s",
                     camera_id, type(exc).__name__)
     return None
 
