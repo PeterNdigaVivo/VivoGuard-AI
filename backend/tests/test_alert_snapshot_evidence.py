@@ -3,9 +3,12 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
-from app.api.alerts import alert_snapshot, alert_snapshot_at
+from app.api.alerts import alert_snapshot, alert_snapshot_at, router
+from app.database import get_db
+from app.deps import get_current_user
 from app.config import settings
 from app.models import Alert, DetectionEvent
 
@@ -92,3 +95,34 @@ def test_filmstrip_symlink_cannot_cross_alert_directories(tmp_path, monkeypatch)
     with pytest.raises(HTTPException) as exc:
         alert_snapshot_at(11, 0, db=db, _u=None)
     assert exc.value.status_code == 404
+
+
+def test_incident_media_responses_disallow_caching_including_video_ranges(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
+    thumbnail = tmp_path / "snapshots" / "7.jpg"
+    frame = tmp_path / "alert_snaps" / "8" / "11" / "7.jpg"
+    clip = tmp_path / "alert_clips" / "11.mp4"
+    for path in (thumbnail, frame, clip):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"synthetic media")
+    db = _FakeDb(
+        SimpleNamespace(id=11, event_id=22, snapshot_paths=[str(frame)]),
+        SimpleNamespace(thumbnail_path=str(thumbnail), extra={"alert_clip_path": str(clip)}),
+    )
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_user] = lambda: object()
+
+    with TestClient(app) as client:
+        for path in ("/snapshot", "/snapshot/0", "/clip"):
+            response = client.get(f"/alerts/11{path}")
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "private, no-store"
+        ranged = client.get("/alerts/11/clip", headers={"Range": "bytes=0-2"})
+        assert ranged.status_code == 206
+        assert ranged.content == b"syn"
+        assert ranged.headers["cache-control"] == "private, no-store"
+        missing = client.get("/alerts/11/snapshot/1")
+        assert missing.status_code == 404
+        assert missing.headers["cache-control"] == "private, no-store"

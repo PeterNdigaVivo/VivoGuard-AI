@@ -1624,6 +1624,13 @@ def add_note(alert_id: int, body: AlertNoteIn,
     return _to_alert_out(a, ev, cam, zone, store)
 
 
+_EVIDENCE_HEADERS = {"Cache-Control": "private, no-store"}
+
+
+def _evidence_not_found(detail: str) -> HTTPException:
+    return HTTPException(404, detail, headers=_EVIDENCE_HEADERS)
+
+
 @router.get("/{alert_id}/snapshot")
 def alert_snapshot(alert_id: int, db: Session = Depends(get_db),
                    _u: User = Depends(get_current_user)):
@@ -1637,17 +1644,17 @@ def alert_snapshot(alert_id: int, db: Session = Depends(get_db),
 
     a = db.get(Alert, alert_id)
     if not a:
-        raise HTTPException(404, "alert not found")
+        raise _evidence_not_found("alert not found")
     ev = db.get(DetectionEvent, a.event_id)
     if not ev:
-        raise HTTPException(404, "event not found")
+        raise _evidence_not_found("event not found")
 
     # Archived moment-of-detection thumbnail only.
     path = alert_snapshot_file(ev.thumbnail_path, recordings_dir=settings.recordings_dir)
     if path is not None:
-        return FileResponse(str(path), media_type="image/jpeg")
+        return FileResponse(str(path), media_type="image/jpeg", headers=_EVIDENCE_HEADERS)
 
-    raise HTTPException(404, "incident snapshot unavailable")
+    raise _evidence_not_found("incident snapshot unavailable")
 
 
 @router.get("/{alert_id}/snapshot/{idx}")
@@ -1661,16 +1668,16 @@ def alert_snapshot_at(alert_id: int, idx: int,
     from fastapi.responses import FileResponse
     a = db.get(Alert, alert_id)
     if not a:
-        raise HTTPException(404, "alert not found")
+        raise _evidence_not_found("alert not found")
     paths = list(a.snapshot_paths or [])
     if idx < 0 or idx >= len(paths):
-        raise HTTPException(404, "snapshot index out of range")
+        raise _evidence_not_found("snapshot index out of range")
     path = alert_snapshot_file(
         paths[idx], recordings_dir=settings.recordings_dir, filmstrip_alert_id=alert_id,
     )
     if path is None:
-        raise HTTPException(404, "snapshot file missing (pruned?)")
-    return FileResponse(str(path), media_type="image/jpeg")
+        raise _evidence_not_found("snapshot file missing (pruned?)")
+    return FileResponse(str(path), media_type="image/jpeg", headers=_EVIDENCE_HEADERS)
 
 
 @router.get("/{alert_id}/clip")
@@ -1682,7 +1689,7 @@ def alert_clip(alert_id: int, db: Session = Depends(get_db),
     from fastapi.responses import FileResponse
     a = db.get(Alert, alert_id)
     if not a:
-        raise HTTPException(404, "alert not found")
+        raise _evidence_not_found("alert not found")
     ev = db.get(DetectionEvent, a.event_id)
     extra = (ev.extra or {}) if ev else {}
     path = alert_clip_file(
@@ -1690,7 +1697,7 @@ def alert_clip(alert_id: int, db: Session = Depends(get_db),
         expected_sha256=extra.get("alert_clip_sha256"),
     )
     if path is None:
-        raise HTTPException(404, "clip not available")
+        raise _evidence_not_found("clip not available")
 
     return FileResponse(str(path), media_type="video/mp4",
-                        filename=f"alert_{alert_id}.mp4")
+                        filename=f"alert_{alert_id}.mp4", headers=_EVIDENCE_HEADERS)

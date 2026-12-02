@@ -21,78 +21,44 @@ import { Link } from 'react-router-dom'
 import { alerts as alertsApi, type Alert } from '@/api/alerts'
 
 
-// <img src=…> can't carry the bearer header, so we fetch the
-// snapshot endpoint with credentials and turn the blob into an
-// object URL. Cached at module scope so groups of alerts referring
-// to the same camera don't refetch — sub-fetches dedupe naturally
-// because the URL is keyed by alert id.
-const _snapshotCache = new Map<number, string>()
-
-function useSnapshot(alertId: number, url: string | null) {
-  const [src, setSrc] = useState<string | null>(_snapshotCache.get(alertId) ?? null)
-  const [failed, setFailed] = useState(false)
+// Evidence is fetched with its bearer token and kept only while this view uses it.
+function useEvidenceBlob(url: string | null, enabled = true) {
+  const [result, setResult] = useState<{ url: string; src: string | null } | null>(null)
 
   useEffect(() => {
-    if (!url) { setFailed(true); return }
-    if (_snapshotCache.has(alertId)) {
-      setSrc(_snapshotCache.get(alertId)!); return
-    }
-    let cancelled = false
-    let created: string | null = null
-    const tok = localStorage.getItem('vg_access_token') ?? ''
-    fetch(url, { headers: { Authorization: `Bearer ${tok}` } })
-      .then(r => r.ok ? r.blob() : null)
-      .then(blob => {
-        if (cancelled || !blob) {
-          if (!cancelled) setFailed(true)
-          return
-        }
-        created = URL.createObjectURL(blob)
-        _snapshotCache.set(alertId, created)
-        setSrc(created)
-      })
-      .catch(() => { if (!cancelled) setFailed(true) })
-    return () => {
-      cancelled = true
-      // Don't revoke `created` — we cache it for future renders.
-    }
-  }, [alertId, url])
-
-  return { src, failed }
-}
-
-// Alert video clip. Same bearer-header problem as snapshots (a bare
-// <video src> can't send the JWT → 401), but clips are multi-MB so we
-// fetch LAZILY only when `enabled` (the modal is open) and REVOKE the
-// object URL on close to free memory (no module cache).
-function useClip(alertId: number, url: string | null, enabled: boolean) {
-  const [src, setSrc] = useState<string | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [failed, setFailed] = useState(false)
-
-  useEffect(() => {
+    setResult(null)
     if (!enabled || !url) return
-    let cancelled = false
-    let created: string | null = null
-    setLoading(true); setFailed(false)
-    const tok = localStorage.getItem('vg_access_token') ?? ''
-    fetch(url, { headers: { Authorization: `Bearer ${tok}` } })
-      .then(r => (r.ok ? r.blob() : null))
-      .then(blob => {
-        if (cancelled) return
-        if (!blob) { setFailed(true); setLoading(false); return }
-        created = URL.createObjectURL(blob)
-        setSrc(created); setLoading(false)
-      })
-      .catch(() => { if (!cancelled) { setFailed(true); setLoading(false) } })
-    return () => {
-      cancelled = true
-      if (created) URL.revokeObjectURL(created)
-      setSrc(null)
-    }
-  }, [alertId, url, enabled])
 
-  return { src, loading, failed }
+    const controller = new AbortController()
+    let objectUrl: string | null = null
+    const token = localStorage.getItem('vg_access_token') ?? ''
+    fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+      .then(response => response.ok ? response.blob() : null)
+      .then(blob => {
+        if (controller.signal.aborted) return
+        objectUrl = blob ? URL.createObjectURL(blob) : null
+        setResult({ url, src: objectUrl })
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setResult({ url, src: null })
+      })
+
+    return () => {
+      controller.abort()
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [url, enabled])
+
+  const current = enabled && result?.url === url ? result : null
+  return {
+    src: current?.src ?? null,
+    loading: Boolean(enabled && url && !current),
+    failed: enabled && (!url || current?.src === null),
+  }
 }
 
 // Clip extraction happens asynchronously after an alert is first delivered.
@@ -149,37 +115,8 @@ function useLatestClipMetadata(alertId: number, initialUrl: string | null,
 }
 
 
-// Filmstrip images. The /alerts/{id}/snapshot/{idx} endpoint requires the JWT
-// bearer header, so a bare <img src> (which can't send it) 401s and shows
-// black. Same authenticated fetch → blob-URL pattern as useSnapshot. Cached at
-// module scope keyed by alert+index so thumbnails and the lightbox share one
-// fetch and re-renders don't refetch.
-const _filmstripCache = new Map<string, string>()
-
 function useFilmstripSrc(alertId: number, idx: number) {
-  const key = `${alertId}:${idx}`
-  const [src, setSrc] = useState<string | null>(_filmstripCache.get(key) ?? null)
-  const [failed, setFailed] = useState(false)
-
-  useEffect(() => {
-    if (_filmstripCache.has(key)) { setSrc(_filmstripCache.get(key)!); setFailed(false); return }
-    let cancelled = false
-    setSrc(null); setFailed(false)
-    const tok = localStorage.getItem('vg_access_token') ?? ''
-    fetch(`/api/alerts/${alertId}/snapshot/${idx}`,
-          { headers: { Authorization: `Bearer ${tok}` } })
-      .then(r => (r.ok ? r.blob() : null))
-      .then(blob => {
-        if (cancelled || !blob) { if (!cancelled) setFailed(true); return }
-        const url = URL.createObjectURL(blob)
-        _filmstripCache.set(key, url)   // kept for future renders (not revoked)
-        setSrc(url)
-      })
-      .catch(() => { if (!cancelled) setFailed(true) })
-    return () => { cancelled = true }
-  }, [alertId, idx, key])
-
-  return { src, failed }
+  return useEvidenceBlob(`/api/alerts/${alertId}/snapshot/${idx}`)
 }
 
 function FilmstripThumb({ alertId, idx, onOpen }: {
@@ -213,7 +150,7 @@ function FilmstripThumb({ alertId, idx, onOpen }: {
 
 // Full-screen filmstrip viewer with prev/next navigation. Clicking a thumbnail
 // opens this at that index; ← / → (buttons or keys) step through all snapshots,
-// Esc or a click on the backdrop closes. Reuses the authenticated blob cache.
+// Esc or a click on the backdrop closes.
 function FilmstripLightbox({ alertId, count, index, title, onClose, onIndex }: {
   alertId: number; count: number; index: number; title: string
   onClose: () => void; onIndex: (i: number) => void
@@ -512,13 +449,13 @@ export function AlertCard({ alert: incoming, groupCount, groupLast, groupUnresol
     setNoteOpen(false)
   }
 
-  const { src: snapUrl, failed: snapAuthFailed } = useSnapshot(alert.id, alert.snapshot_url)
+  const { src: snapUrl, failed: snapAuthFailed } = useEvidenceBlob(alert.snapshot_url)
   const { url: latestClipUrl, status: latestClipStatus } = useLatestClipMetadata(
     alert.id, alert.clip_url, alert.clip_status, clipModal,
   )
   // Lazily loads the authenticated clip blob only while the modal is open.
   const { src: clipSrc, loading: clipLoading, failed: clipFailed } =
-    useClip(alert.id, latestClipUrl, clipModal)
+    useEvidenceBlob(latestClipUrl, clipModal)
   // Playback error (e.g. codec the browser can't decode), distinct from a
   // load/auth failure. Reset whenever a new clip blob is loaded.
   const [clipPlayError, setClipPlayError] = useState(false)
