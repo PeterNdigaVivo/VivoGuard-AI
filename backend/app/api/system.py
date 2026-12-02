@@ -53,27 +53,28 @@ def _pipeline_age_seconds(
     return now - timestamp if timestamp is not None else None
 
 
+def _inference_count(pipeline: dict, field: str) -> int | None:
+    value = pipeline.get(field)
+    return value if type(value) is int and value >= 0 else None
+
+
 def _proof_of_life_state(pipeline: dict | None, *, now: float) -> str:
     """Classify monitoring liveness without treating a quiet store as failed."""
     age = _pipeline_age_seconds(pipeline, now=now)
     if not pipeline or age is None or age > 10 * 60:
         return "offline"
-    total = int(pipeline.get("cameras_total") or 0)
-    fresh = int(pipeline.get("cameras_fresh") or 0)
-    active = _finite_metric(pipeline.get("cameras_actively_inferencing"))
-    waiting = int(pipeline.get("cameras_waiting_for_worker") or 0)
-    critical_overdue = pipeline.get("critical_cameras_overdue")
-    standard_overdue = pipeline.get("standard_cameras_overdue")
+    total = _inference_count(pipeline, "cameras_total")
+    fresh = _inference_count(pipeline, "cameras_fresh")
+    active = _inference_count(pipeline, "cameras_actively_inferencing")
     if (
-        total == 0
-        or fresh < total
+        age > INFERENCE_HEARTBEAT_MAX_AGE_SECONDS
+        or total is None
+        or fresh != total
         or active is None
-        or active < 1
-        or waiting > 0
-        or critical_overdue is None
-        or standard_overdue is None
-        or int(critical_overdue) > 0
-        or int(standard_overdue) > 0
+        or not 1 <= active <= total
+        or _inference_count(pipeline, "cameras_waiting_for_worker") != 0
+        or _inference_count(pipeline, "critical_cameras_overdue") != 0
+        or _inference_count(pipeline, "standard_cameras_overdue") != 0
     ):
         return "degraded"
     return "active"
@@ -383,9 +384,16 @@ def proof_of_life(db: Session = Depends(get_db), _u=Depends(get_current_user)):
     """Lightweight operator signal that distinguishes quiet from offline."""
     now_dt = datetime.now(timezone.utc)
     now_ts = now_dt.timestamp()
-    fb = FrameBuffer()
-    pipeline = _decode_inference_pipeline(fb.r.get("vg:inference:health"))
+    try:
+        pipeline = _decode_inference_pipeline(FrameBuffer().r.get("vg:inference:health"))
+    except RedisError:
+        pipeline = None
+        state = "unavailable"
+    else:
+        state = _proof_of_life_state(pipeline, now=now_ts)
     pipeline_age = _pipeline_age_seconds(pipeline, now=now_ts)
+    coverage = pipeline or {}
+    rotation = _finite_metric(coverage.get("estimated_full_rotation_seconds"))
     latest_detection = db.query(func.max(DetectionEvent.timestamp)).scalar()
     latest_alert = db.query(func.max(Alert.created_at)).scalar()
 
@@ -398,24 +406,16 @@ def proof_of_life(db: Session = Depends(get_db), _u=Depends(get_current_user)):
 
     return {
         "now": now_dt.isoformat(),
-        "state": _proof_of_life_state(pipeline, now=now_ts),
+        "state": state,
         "latest_detection_at": latest_detection.isoformat() if latest_detection else None,
         "latest_detection_age_seconds": age_seconds(latest_detection),
         "latest_alert_at": latest_alert.isoformat() if latest_alert else None,
         "latest_alert_age_seconds": age_seconds(latest_alert),
         "pipeline_age_seconds": int(pipeline_age) if pipeline_age is not None else None,
-        "cameras_total": int((pipeline or {}).get("cameras_total") or 0),
-        "cameras_fresh": int((pipeline or {}).get("cameras_fresh") or 0),
-        "cameras_actively_inferencing": (
-            pipeline.get("cameras_actively_inferencing") if pipeline else None
-        ),
-        "cameras_waiting_for_worker": (
-            pipeline.get("cameras_waiting_for_worker") if pipeline else None
-        ),
-        "inference_queue_depth": (
-            pipeline.get("inference_queue_depth") if pipeline else None
-        ),
-        "estimated_full_rotation_seconds": (
-            pipeline.get("estimated_full_rotation_seconds") if pipeline else None
-        ),
+        "cameras_total": _inference_count(coverage, "cameras_total"),
+        "cameras_fresh": _inference_count(coverage, "cameras_fresh"),
+        "cameras_actively_inferencing": _inference_count(coverage, "cameras_actively_inferencing"),
+        "cameras_waiting_for_worker": _inference_count(coverage, "cameras_waiting_for_worker"),
+        "inference_queue_depth": _inference_count(coverage, "inference_queue_depth"),
+        "estimated_full_rotation_seconds": rotation if rotation is not None and rotation >= 0 else None,
     }

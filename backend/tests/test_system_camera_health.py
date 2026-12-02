@@ -1,5 +1,6 @@
 import json
 import sys
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -128,6 +129,67 @@ def test_proof_of_life_degrades_without_active_inference(active) -> None:
     assert _proof_of_life_state(pipeline, now=1000) == "degraded"
     del pipeline["cameras_actively_inferencing"]
     assert _proof_of_life_state(pipeline, now=1000) == "degraded"
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("cameras_total", "unknown"),
+    ("cameras_fresh", 11),
+    ("cameras_actively_inferencing", 11),
+    ("cameras_waiting_for_worker", -1),
+    ("critical_cameras_overdue", False),
+    ("standard_cameras_overdue", []),
+    ("last_run_ts", 879),
+])
+def test_proof_of_life_degrades_when_coverage_cannot_be_verified(field, value):
+    pipeline = {
+        "last_run_ts": 990,
+        "cameras_total": 10,
+        "cameras_fresh": 10,
+        "cameras_actively_inferencing": 2,
+        "cameras_waiting_for_worker": 0,
+        "critical_cameras_overdue": 0,
+        "standard_cameras_overdue": 0,
+        field: value,
+    }
+    assert _proof_of_life_state(pipeline, now=1000) == "degraded"
+
+
+def test_proof_of_life_keeps_valid_counts_when_other_metrics_are_malformed(monkeypatch):
+    frame_buffer = Mock()
+    frame_buffer.r.get.return_value = json.dumps({
+        "last_run_ts": int(datetime.now(timezone.utc).timestamp()),
+        "cameras_total": 113, "cameras_fresh": {"invalid": True},
+        "cameras_actively_inferencing": 31, "cameras_waiting_for_worker": "unknown",
+        "inference_queue_depth": True, "estimated_full_rotation_seconds": "Infinity",
+    })
+    monkeypatch.setattr("app.api.system.FrameBuffer", lambda: frame_buffer)
+    db = Mock()
+    db.query.return_value.scalar.return_value = None
+
+    result = proof_of_life(db=db, _u=None)
+
+    assert result["state"] == "degraded"
+    assert result["cameras_total"] == 113
+    assert result["cameras_actively_inferencing"] == 31
+    for field in ("cameras_fresh", "cameras_waiting_for_worker", "inference_queue_depth",
+                  "estimated_full_rotation_seconds"):
+        assert result[field] is None
+
+
+def test_proof_of_life_distinguishes_redis_read_failure_from_offline(monkeypatch):
+    frame_buffer = Mock()
+    frame_buffer.r.get.side_effect = RedisError("test broker read failure")
+    monkeypatch.setattr("app.api.system.FrameBuffer", lambda: frame_buffer)
+    latest = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
+    db = Mock()
+    db.query.return_value.scalar.return_value = latest
+
+    result = proof_of_life(db=db, _u=None)
+
+    assert result["state"] == "unavailable"
+    assert result["pipeline_age_seconds"] is None
+    assert result["cameras_fresh"] is None
+    assert result["latest_detection_at"] == latest.isoformat()
 
 
 def test_batch_shadow_telemetry_retains_non_authoritative_marker() -> None:

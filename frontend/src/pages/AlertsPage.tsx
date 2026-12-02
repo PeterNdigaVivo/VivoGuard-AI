@@ -29,12 +29,12 @@ const PAGE_SIZE = 100
 
 interface ProofOfLife {
   now: string
-  state: 'active' | 'degraded' | 'offline'
+  state: 'active' | 'degraded' | 'offline' | 'unavailable'
   latest_detection_age_seconds: number | null
   latest_alert_age_seconds: number | null
   pipeline_age_seconds: number | null
-  cameras_total: number
-  cameras_fresh: number
+  cameras_total: number | null
+  cameras_fresh: number | null
   cameras_actively_inferencing: number | null
   cameras_waiting_for_worker: number | null
   inference_queue_depth: number | null
@@ -61,7 +61,7 @@ export default function AlertsPage() {
   const [summaryError, setSummaryError] = useState<string | null>(null)
   const [summaryLoading, setSummaryLoading] = useState(true)
   const [hasMore, setHasMore] = useState(false)
-  const [proof, setProof] = useState<ProofOfLife | null>(null)
+  const [proof, setProof] = useState<ProofOfLife | null | undefined>()
   const requestSequence = useRef(0)
   const [summary, setSummary] = useState({
     urgent: 0, attention: 0,
@@ -297,7 +297,7 @@ export default function AlertsPage() {
         </div>
       } />
 
-      {proof && <ProofOfLifeCard proof={proof} />}
+      {proof !== undefined && <ProofOfLifeCard proof={proof} />}
 
       {/* Executive summary bar — spec Part 1 §3. Four-tier severity
           counts + resolved tally + avg-time-to-resolve + vs-yesterday
@@ -428,7 +428,14 @@ export default function AlertsPage() {
   )
 }
 
-function ProofOfLifeCard({ proof }: { proof: ProofOfLife }) {
+function ProofOfLifeCard({ proof }: { proof: ProofOfLife | null }) {
+  if (proof == null || proof.state === 'unavailable') {
+    return (
+      <Card className="p-3 mb-4 border border-amber-300 bg-amber-50 text-amber-950">
+        <div role="status" className="text-sm font-semibold">Monitoring status unavailable</div>
+      </Card>
+    )
+  }
   const colour = proof.state === 'active'
     ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
     : proof.state === 'degraded'
@@ -437,7 +444,7 @@ function ProofOfLifeCard({ proof }: { proof: ProofOfLife }) {
   const title = proof.state === 'active'
     ? 'Monitoring active'
     : proof.state === 'degraded'
-      ? 'Monitoring active — coverage or capacity constrained'
+      ? 'Monitoring health degraded'
       : 'Monitoring offline — investigate now'
   return (
     <Card className={`p-3 mb-4 border ${colour}`}>
@@ -448,7 +455,7 @@ function ProofOfLifeCard({ proof }: { proof: ProofOfLife }) {
         </div>
         <div><span className="text-xs opacity-70">Latest detection</span><br /><strong>{ageLabel(proof.latest_detection_age_seconds)}</strong></div>
         <div><span className="text-xs opacity-70">Latest alert</span><br /><strong>{ageLabel(proof.latest_alert_age_seconds)}</strong></div>
-        <div><span className="text-xs opacity-70">Fresh feeds</span><br /><strong>{proof.cameras_fresh}/{proof.cameras_total}</strong></div>
+        <div><span className="text-xs opacity-70">Fresh feeds</span><br /><strong>{proof.cameras_fresh ?? '—'}/{proof.cameras_total ?? '—'}</strong></div>
         <div><span className="text-xs opacity-70">Active / waiting</span><br /><strong>{proof.cameras_actively_inferencing ?? '—'} / {proof.cameras_waiting_for_worker ?? '—'}</strong></div>
         <div><span className="text-xs opacity-70">Full rotation</span><br /><strong>{proof.estimated_full_rotation_seconds == null ? '—' : `${Math.ceil(proof.estimated_full_rotation_seconds / 60)} min`}</strong></div>
       </div>
