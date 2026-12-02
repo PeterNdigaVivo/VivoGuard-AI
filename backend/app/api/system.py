@@ -17,12 +17,12 @@ from app.database import get_db
 from app.deps import get_current_user
 from app.models import Alert, Camera, DetectionEvent
 from app.stream.frame_buffer import FrameBuffer
+from app.utils.inference_recovery import current_recording_heartbeat
 from app.utils.stream_secrets import redact_stream_credentials
 
 router = APIRouter(prefix="/system", tags=["system"])
 
 STREAM_FRESH_SECONDS = 10.0
-RECORDING_HEALTH_MAX_AGE_SECONDS = 180.0
 WORKER_BACKEND_MAX_AGE_SECONDS = 180.0
 INFERENCE_BACKENDS = {"cpu", "cuda", "rocm", "mps", "intel"}
 
@@ -149,9 +149,7 @@ def _inference_worker_backends(r, pipeline: dict | None, *, now: float | None = 
 
 
 def _current_recording_pipeline(raw_pipeline, *, now: float) -> dict | None:
-    pipeline = _decode_inference_pipeline(raw_pipeline)
-    age = _pipeline_age_seconds(pipeline, now=now)
-    return pipeline if age is not None and age < RECORDING_HEALTH_MAX_AGE_SECONDS else None
+    return current_recording_heartbeat(raw_pipeline, now=now)
 
 
 def _inference_baseline(db: Session, *, now: datetime) -> dict:

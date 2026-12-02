@@ -186,6 +186,19 @@ def _friendly_health(snap: dict) -> tuple[str, list[tuple[str, str]]]:
                              + ("…" if len(cams['offline_names']) > 6 else "")
                              + ")" if cams.get("offline_names") else "")))
 
+    recording = snap.get("recording") or {}
+    recording_status = recording.get("status")
+    if recording_status in {"healthy", "degraded"}:
+        mark = "✅" if recording_status == "healthy" else "⚠️"
+        lines.append((mark, f"{recording['recording']} of {recording['expected']} "
+                            "scheduled cameras recording"))
+    elif recording_status == "unavailable":
+        lines.append(("⚠️", "Live recording coverage unavailable"))
+    elif recording_status == "inactive":
+        lines.append(("ℹ️", "Outside the scheduled recording window"))
+    elif recording_status == "disabled":
+        lines.append(("ℹ️", "Recording disabled"))
+
     sto = snap.get("storage") or {}
     if sto.get("percent_used") is not None:
         pct = sto["percent_used"]

@@ -17,6 +17,18 @@ def _heartbeat_age(health: dict, now: float) -> float | None:
     return age if math.isfinite(age) else None
 
 
+def current_recording_heartbeat(raw: str | bytes | None, *, now: float) -> dict | None:
+    """Decode the recorder heartbeat within its 180-second lifetime."""
+    try:
+        health = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(health, dict) or isinstance(health.get("last_run_ts"), bool):
+        return None
+    age = _heartbeat_age(health, now)
+    return health if age is not None and 0 <= age < min(180, now) else None
+
+
 def inference_recovered(
     health: object, *, now: float, after: int | None = None, min_fresh: int = 0,
 ) -> bool:

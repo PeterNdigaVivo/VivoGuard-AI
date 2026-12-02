@@ -31,6 +31,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.utils.inference_recovery import current_recording_heartbeat
 
 log = logging.getLogger(__name__)
 
@@ -160,6 +161,8 @@ def _containers(r) -> list[dict]:
 
 
 # Section defaults — what a failed section reports instead of 500ing.
+_RECORDING_UNAVAILABLE = {"status": "unavailable", "expected": None, "recording": None}
+
 _DEFAULTS: dict[str, dict] = {
     "containers": {},   # list handled specially below
     "cameras": {"total": 0, "streaming": 0, "offline": 0,
@@ -179,6 +182,31 @@ _DEFAULTS: dict[str, dict] = {
     "integrations": {"bytetrack_active": False, "supervision_active": False,
                      "mannequin_filter_active": False},
 }
+
+
+def _recording_coverage(redis_client, *, enabled: bool, now: float) -> dict:
+    """Summarize live recorder coverage without including camera details."""
+    if not enabled:
+        return {**_RECORDING_UNAVAILABLE, "status": "disabled"}
+    if redis_client is None:
+        return _RECORDING_UNAVAILABLE.copy()
+    heartbeat = current_recording_heartbeat(redis_client.get("vg:recording:health"), now=now)
+    if heartbeat is None:
+        return _RECORDING_UNAVAILABLE.copy()
+    active = heartbeat.get("window_active")
+    expected = heartbeat.get("cameras_expected")
+    recording = heartbeat.get("cameras_recording")
+    if type(active) is not bool or type(expected) is not int or type(recording) is not int:
+        return _RECORDING_UNAVAILABLE.copy()
+    if not 0 <= recording <= expected or (not active and recording):
+        return _RECORDING_UNAVAILABLE.copy()
+    if not active:
+        return {**_RECORDING_UNAVAILABLE, "status": "inactive"}
+    return {
+        "status": "healthy" if expected > 0 and recording == expected else "degraded",
+        "expected": expected,
+        "recording": recording,
+    }
 
 
 def collect_system_health(db: Session) -> dict:
@@ -397,6 +425,11 @@ def collect_system_health(db: Session) -> dict:
                             [{"name": "api", "status": "running",
                               "uptime": None, "healthy": True}]),
         "cameras": guard("cameras", _cameras, _DEFAULTS["cameras"]),
+        "recording": guard(
+            "recording",
+            lambda: _recording_coverage(r, enabled=settings.recording_enabled, now=time.time()),
+            _RECORDING_UNAVAILABLE.copy(),
+        ),
         "detection": guard("detection", _detection, _DEFAULTS["detection"]),
         "model": guard("model", _model, _DEFAULTS["model"]),
         "training": guard("training", _training, _DEFAULTS["training"]),
@@ -416,7 +449,8 @@ def overall_status(snap: dict) -> tuple[str, str]:
     🔴 Critical: storage > 90%, zero cameras streaming, or a core
        service (postgres / redis) down.
     🟡 Warning: storage > 80%, any camera offline, no celery worker,
-       a training backlog (> 5 queued), or any collector section
+       degraded or unavailable recording coverage, a training backlog
+       (> 5 queued), or any collector section
        failing.
     🟢 Healthy: everything else.
     """
@@ -432,8 +466,9 @@ def overall_status(snap: dict) -> tuple[str, str]:
     worker_down = any(not c.get("healthy")
                       for c in (snap.get("containers") or [])
                       if c.get("name") == "celery-workers")
+    recording_status = (snap.get("recording") or {}).get("status")
     if (pct is not None and pct > 80) or cams.get("offline", 0) > 0 \
-            or worker_down \
+            or worker_down or recording_status in {"degraded", "unavailable"} \
             or (snap.get("training") or {}).get("jobs_queued", 0) > 5 \
             or snap.get("collection_errors"):
         return "🟡", "Warning"

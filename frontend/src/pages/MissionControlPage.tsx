@@ -18,6 +18,11 @@ interface Snapshot {
     total: number; streaming: number; offline: number
     offline_names: string[]; ai_enabled_active: number
   }
+  recording?: {
+    status: 'healthy' | 'degraded' | 'unavailable' | 'inactive' | 'disabled'
+    expected: number | null
+    recording: number | null
+  }
   detection: {
     events_last_30min_by_type: Record<string, number>
     total_events_today: number
@@ -155,6 +160,18 @@ export default function MissionControlPage() {
               <div className="text-sm text-slate-500 dark:text-slate-300 mt-1">
                 {data.cameras.offline} offline · {data.cameras.ai_enabled_active} AI-active
               </div>
+              {data.recording && (
+                <div className={'mt-2 text-sm ' + (
+                  ['degraded', 'unavailable'].includes(data.recording.status)
+                    ? 'text-amber-700 dark:text-amber-400'
+                    : 'text-slate-500 dark:text-slate-300'
+                )}>
+                  {data.recording.status === 'disabled' ? 'Recording disabled'
+                    : data.recording.status === 'inactive' ? 'Outside the scheduled recording window'
+                    : data.recording.status === 'unavailable' ? 'Live recording coverage unavailable'
+                    : `${data.recording.recording} of ${data.recording.expected} scheduled cameras recording`}
+                </div>
+              )}
               {data.cameras.offline_names.length > 0 && (
                 <div className="mt-2 text-xs text-amber-600 dark:text-amber-400">
                   Offline: {data.cameras.offline_names.join(', ')}
