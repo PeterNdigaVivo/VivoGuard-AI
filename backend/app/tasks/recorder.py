@@ -381,7 +381,9 @@ def _source_recording_at(event_timestamp):
     )
 
 
-def _first_covering_recording(db, camera_ids: Collection[int], event_ts: datetime):
+def _first_covering_recording(
+    db, camera_ids: Collection[int], event_ts: datetime, *, require_media: bool = False,
+):
     """Fetch sources in batches so unusable files cannot mask a later match."""
     from app.models import RecordingClip
 
@@ -392,10 +394,16 @@ def _first_covering_recording(db, camera_ids: Collection[int], event_ts: datetim
         .execution_options(yield_per=20)
     )
     with closing(db.scalars(candidates)) as rows:
-        return next(
-            (clip for clip in rows if _covering_recording_source(clip, event_ts) is not None),
-            None,
-        )
+        for clip in rows:
+            source = _covering_recording_source(clip, event_ts)
+            if source is None:
+                continue
+            if require_media and not _recording_output_has_data(
+                str(source), now=_as_utc(event_ts).timestamp(),
+            ):
+                continue
+            return clip
+    return None
 
 
 def _entrance_clip_for(db, ev, ev_ts):

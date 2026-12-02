@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.models import (
     Alert, AssuranceCase, Camera, CriticalZoneRequirement, DetectionEvent,
-    OperationalEvent, RecordingClip, RiskReview, Store, Zone,
+    OperationalEvent, RiskReview, Store, Zone,
 )
 from app.risk.scoring import risk_band, score_operational_event
 from app.utils.evidence_files import alert_clip_file, alert_snapshot_file
@@ -169,6 +169,8 @@ def _resolve_inactive_cases(db: Session, *, case_type: str,
 
 
 def assess_coverage(db: Session, now: datetime | None = None, *, persist: bool = False) -> list[dict]:
+    from app.tasks.recorder import _first_covering_recording
+
     now = ensure_aware(now or utc_now())
     results: list[dict] = []
     active_case_keys: set[str] = set()
@@ -199,13 +201,13 @@ def assess_coverage(db: Session, now: datetime | None = None, *, persist: bool =
         cameras = cameras_q.all()
         fresh = [c for c in cameras if c.status == "online" and c.last_seen_at and
                  now - ensure_aware(c.last_seen_at) <= timedelta(seconds=req.max_frame_age_seconds)]
-        clip_ids = set()
-        if fresh and req.requires_incident_clip:
-            clip_ids = {cid for (cid,) in db.query(RecordingClip.camera_id).filter(
-                RecordingClip.camera_id.in_([c.id for c in fresh]),
-                RecordingClip.status.in_(("recording", "completed")),
-                RecordingClip.file_path.is_not(None)).distinct().all()}
-        clip_ok = (not req.requires_incident_clip or any(c.id in clip_ids for c in fresh))
+        clip_ok = not req.requires_incident_clip
+        if req.requires_incident_clip and fresh:
+            # Use the same source selection as incident extraction and require
+            # actual media rather than recording metadata or startup headers.
+            clip_ok = _first_covering_recording(
+                db, [camera.id for camera in fresh], now, require_media=True,
+            ) is not None
         issues = []
         if len(fresh) < req.required_camera_count:
             issues.append("insufficient_fresh_cameras")

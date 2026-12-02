@@ -1,6 +1,7 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import os
 from types import SimpleNamespace
 
 from fastapi import HTTPException
@@ -11,9 +12,10 @@ from sqlalchemy.orm import Session
 from app.api.operations import (
     MissedEventIn, _verify_odoo_signature, report_missed_event,
 )
+from app.config import settings
 from app.database import Base
 from app.integrations.odoo_pos import normalise_odoo_event
-from app.models import AssuranceCase, Camera, Store, Zone
+from app.models import AssuranceCase, Camera, CriticalZoneRequirement, RecordingClip, Store, Zone
 from app.operations.assurance import (
     assess_coverage, create_alert_quality_cases, create_lone_worker_cases, risk_band,
     score_operational_event, store_is_open,
@@ -98,6 +100,70 @@ def test_assurance_agents_resolve_cases_when_conditions_clear():
         assert lone_worker.resolved_at is not None
         assert alert_quality.status == "resolved"
         assert alert_quality.resolved_at is not None
+
+
+@pytest.mark.parametrize(("source_state", "clip_ok"), [
+    ("current", True),
+    ("older_candidate_valid", True),
+    ("expired", False),
+    ("stalled", False),
+    ("header_only", False),
+    ("missing", False),
+    ("wrong_camera_file", False),
+])
+def test_coverage_requires_a_current_recording_with_media(
+    monkeypatch, tmp_path, source_state, clip_ok,
+):
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
+    now = datetime(2026, 8, 21, 12, 0, tzinfo=timezone.utc)
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        store = Store(name="Coverage test store", country="Kenya")
+        db.add(store)
+        db.flush()
+        camera = Camera(name="Coverage test camera", brand="generic",
+                        connection_type="lan_rtsp", host="127.0.0.1",
+                        store_id=store.id, status="online", last_seen_at=now)
+        db.add_all([camera, CriticalZoneRequirement(
+            name="Entrance evidence", store_id=store.id, zone_kind="entrance",
+        )])
+        db.flush()
+        window_id = "20260821_1400"
+        directory = tmp_path / "clips" / window_id / str(store.id)
+        directory.mkdir(parents=True)
+        owner = camera.id + 1 if source_state == "wrong_camera_file" else camera.id
+        path = directory / f"{owner}.mp4"
+        header = b"\x00\x00\x00\x08ftyp"
+        media = b"\x00\x00\x00\x0cmdatdata"
+        if source_state != "missing":
+            path.write_bytes(header if source_state == "header_only" else header + media)
+            written_at = now - timedelta(minutes=5 if source_state == "stalled" else 0)
+            os.utime(path, (written_at.timestamp(), written_at.timestamp()))
+        expired = source_state == "expired"
+        db.add(RecordingClip(
+            camera_id=camera.id, store_id=store.id, window_id=window_id, file_path=str(path),
+            started_at=now - timedelta(hours=1),
+            status="completed" if expired else "recording",
+            ended_at=now - timedelta(minutes=10) if expired else None,
+        ))
+        if source_state == "older_candidate_valid":
+            incomplete = directory / f"{camera.id}_new.mp4"
+            incomplete.write_bytes(header)
+            os.utime(incomplete, (now.timestamp(), now.timestamp()))
+            db.add(RecordingClip(
+                camera_id=camera.id, store_id=store.id, window_id=window_id,
+                file_path=str(incomplete), started_at=now - timedelta(minutes=1),
+                status="recording",
+            ))
+        db.commit()
+
+        [result] = assess_coverage(db, now, persist=True)
+
+        assert result["clip_retrievable"] is clip_ok
+        assert result["status"] == ("pass" if clip_ok else "warning")
+        assert result["issues"] == ([] if clip_ok else ["incident_clip_unavailable"])
+        assert db.query(AssuranceCase).count() == (0 if clip_ok else 1)
 
 
 def test_missed_event_rejects_camera_from_another_store():
