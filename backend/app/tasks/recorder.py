@@ -378,7 +378,7 @@ def _source_recording_at(event_timestamp):
 
 
 def _first_covering_recording(db, camera_ids: Collection[int], event_ts: datetime):
-    """Fetch sources in batches so vanished files cannot mask a later match."""
+    """Fetch sources in batches so unusable files cannot mask a later match."""
     from app.models import RecordingClip
 
     candidates = (
@@ -388,7 +388,10 @@ def _first_covering_recording(db, camera_ids: Collection[int], event_ts: datetim
         .execution_options(yield_per=20)
     )
     with closing(db.scalars(candidates)) as rows:
-        return next((clip for clip in rows if _recording_covers_event(clip, event_ts)), None)
+        return next(
+            (clip for clip in rows if _covering_recording_source(clip, event_ts) is not None),
+            None,
+        )
 
 
 def _entrance_clip_for(db, ev, ev_ts):
@@ -465,6 +468,12 @@ def _resolve_recording_source(clip) -> Path | None:
     ):
         return None
     return source
+
+
+def _covering_recording_source(clip, event_ts: datetime) -> Path | None:
+    if _recording_covers_event(clip, event_ts):
+        return _resolve_recording_source(clip)
+    return None
 
 
 def _clip_source_matches_event(db, ev, clip) -> bool:
@@ -1098,9 +1107,8 @@ def _extract_one(db, alert, ev, clip, ev_ts) -> bool:
     15s of the door opening. RE-ENCODED (libx264+aac+faststart), not
     stream-copied: the window recordings are fragmented mp4, which
     HTML5 <video> can't play directly."""
-    source = _resolve_recording_source(clip)
-    if (source is None or not _recording_covers_event(clip, ev_ts)
-            or not _clip_source_matches_event(db, ev, clip)):
+    source = _covering_recording_source(clip, ev_ts)
+    if source is None or not _clip_source_matches_event(db, ev, clip):
         log.warning(
             "recorder: rejected unbound evidence alert=%s cam=%s src_cam=%s",
             alert.id, ev.camera_id, getattr(clip, "camera_id", None),
@@ -1226,7 +1234,9 @@ def _pending_alert_clip_rows(db, since: datetime, *, limit: int = 1000):
     # Legacy rows may have no stored size, and files can disappear after
     # finalization. Close the cursor before extraction commits any changes.
     with closing(db.execute(candidates)) as rows:
-        eligible = (row for row in rows if _recording_covers_event(row[2], row[1].timestamp))
+        eligible = (
+            row for row in rows if _covering_recording_source(row[2], row[1].timestamp) is not None
+        )
         return list(islice(eligible, limit))
 
 

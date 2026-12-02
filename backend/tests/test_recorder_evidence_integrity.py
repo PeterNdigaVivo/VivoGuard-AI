@@ -61,9 +61,11 @@ def test_source_coverage_requires_nonempty_media(tmp_path, status):
 
 
 @pytest.mark.parametrize(
-    "unusable", ["ended", "missing_path", "empty_path", "deleted", "missing_file", "empty_file"],
+    "unusable",
+    ["ended", "missing_path", "empty_path", "deleted", "missing_file", "empty_file", "wrong_camera"],
 )
-def test_entrance_selection_reaches_valid_source_after_unusable_rows(tmp_path, unusable):
+def test_entrance_selection_reaches_valid_source_after_unusable_rows(tmp_path, monkeypatch, unusable):
+    monkeypatch.setattr(recorder.settings, "recordings_dir", str(tmp_path))
     db = _session()
     store = Store(name="Evidence Store", country="Kenya")
     db.add(store); db.flush()
@@ -82,13 +84,17 @@ def test_entrance_selection_reaches_valid_source_after_unusable_rows(tmp_path, u
         detection_types_json=["entry_exit"],
     ))
     event_ts = datetime(2026, 8, 24, 9, 30, tzinfo=timezone.utc)
-    valid_path = tmp_path / "valid.mp4"
-    unusable_path = tmp_path / "unusable.mp4"
+    window_id = "20260824_0900"
+    source_dir = tmp_path / "clips" / window_id / str(store.id)
+    source_dir.mkdir(parents=True)
+    valid_path = source_dir / f"{entrance.id}.mp4"
+    source_camera_id = anchor.id if unusable == "wrong_camera" else entrance.id
+    unusable_path = source_dir / f"{source_camera_id}_unusable.mp4"
     valid_path.write_bytes(b"valid")
     if unusable != "missing_file":
         unusable_path.write_bytes(b"" if unusable == "empty_file" else b"unusable")
     valid = RecordingClip(
-        camera_id=entrance.id, store_id=store.id, window_id="valid",
+        camera_id=entrance.id, store_id=store.id, window_id=window_id,
         file_path=str(valid_path), started_at=event_ts - timedelta(hours=1),
         ended_at=event_ts + timedelta(minutes=1), status="completed",
     )
@@ -100,7 +106,7 @@ def test_entrance_selection_reaches_valid_source_after_unusable_rows(tmp_path, u
     db.add(valid)
     for index in range(21):
         db.add(RecordingClip(
-            camera_id=entrance.id, store_id=store.id, window_id=f"unusable-{index}",
+            camera_id=entrance.id, store_id=store.id, window_id=window_id,
             file_path=paths.get(unusable, str(unusable_path)),
             started_at=event_ts - timedelta(minutes=10, seconds=index),
             ended_at=ended_at, status=status,
@@ -164,9 +170,12 @@ def test_cross_camera_evidence_requires_same_store_entrance(tmp_path):
 
 
 @pytest.mark.parametrize("unusable_source", [
-    "missing_path", "empty_path", "known_empty", "legacy_empty", "missing_file",
+    "missing_path", "empty_path", "known_empty", "legacy_empty", "missing_file", "wrong_store",
 ])
-def test_pending_clip_batch_excludes_completed_work_and_unusable_sources(tmp_path, unusable_source):
+def test_pending_clip_batch_excludes_completed_work_and_unusable_sources(
+    tmp_path, monkeypatch, unusable_source,
+):
+    monkeypatch.setattr(recorder.settings, "recordings_dir", str(tmp_path))
     db = _session()
     camera = Camera(
         name="Busy Camera", brand="generic", connection_type="lan_rtsp",
@@ -174,33 +183,40 @@ def test_pending_clip_batch_excludes_completed_work_and_unusable_sources(tmp_pat
     )
     db.add(camera); db.flush()
     now = datetime(2026, 8, 25, 9, 0, tzinfo=timezone.utc)
-    source = tmp_path / "source.mp4"
+    window_id = "20260825_0700"
+    source_dir = tmp_path / "clips" / window_id / "0"
+    source_dir.mkdir(parents=True)
+    source = source_dir / f"{camera.id}.mp4"
     source.write_bytes(b"recording")
     recording = RecordingClip(
-        camera_id=camera.id, window_id="busy", file_path=str(source),
+        camera_id=camera.id, window_id=window_id, file_path=str(source),
         started_at=now - timedelta(hours=1),
         ended_at=now + timedelta(hours=1), status="completed",
     )
-    empty_file = tmp_path / "empty.mp4"
+    empty_file = source_dir / f"{camera.id}_empty.mp4"
     empty_file.touch()
+    wrong_store = source_dir.parent / "2" / f"{camera.id}.mp4"
+    wrong_store.parent.mkdir()
+    wrong_store.write_bytes(b"unrelated recording")
     unusable_path = {
         "missing_path": None,
         "empty_path": "",
         "known_empty": str(empty_file),
         "legacy_empty": str(empty_file),
-        "missing_file": str(tmp_path / "missing.mp4"),
+        "missing_file": str(source_dir / f"{camera.id}_missing.mp4"),
+        "wrong_store": str(wrong_store),
     }[unusable_source]
     # Legacy candidate rows span more than one database fetch batch.
-    failures = 105 if unusable_source in {"legacy_empty", "missing_file"} else 1
+    failures = 105 if unusable_source in {"legacy_empty", "missing_file", "wrong_store"} else 1
     db.add(recording)
     db.add_all(
         RecordingClip(
-            camera_id=camera.id, window_id=f"unusable-{index}", file_path=unusable_path,
+            camera_id=camera.id, window_id=window_id, file_path=unusable_path,
             started_at=now - timedelta(minutes=30),
             ended_at=now + timedelta(minutes=1), status="completed",
             file_size_mb=0 if unusable_source == "known_empty" else None,
         )
-        for index in range(failures)
+        for _ in range(failures)
     )
     completed_event = DetectionEvent(
         camera_id=camera.id, detection_type="intrusion", confidence=0.9,
@@ -265,6 +281,7 @@ def test_open_close_backfill_excludes_completed_clips_before_limit():
 
 
 def test_clip_recovery_respects_terminal_clip_retention(monkeypatch, tmp_path):
+    monkeypatch.setattr(recorder.settings, "recordings_dir", str(tmp_path))
     monkeypatch.setattr(recorder.settings, "recording_alert_clip_retention_hours", 2)
     now = datetime.now(timezone.utc)
     old = now - timedelta(hours=3)
@@ -285,10 +302,10 @@ def test_clip_recovery_respects_terminal_clip_retention(monkeypatch, tmp_path):
         )
         db.add(camera)
         db.flush()
-        source = tmp_path / "source.mp4"
+        source = _extraction_source(tmp_path, f"{camera.id}.mp4")
         source.write_bytes(b"synthetic source")
         db.add(RecordingClip(
-            camera_id=camera.id, window_id="window", file_path=str(source),
+            camera_id=camera.id, window_id="20260825_0900", file_path=str(source),
             started_at=now - timedelta(hours=4), ended_at=now, status="completed",
         ))
         expected = set()
@@ -363,13 +380,16 @@ def test_open_clip_falls_back_to_event_recording_after_entrance_failure(
     event = SimpleNamespace(
         camera_id=1, timestamp=event_ts, detection_type="shop_open_close", extra={},
     )
+    source_dir = tmp_path / "clips" / "20260825_0900" / "0"
+    source_dir.mkdir(parents=True)
     entrance, own, unused = [
         SimpleNamespace(
-            id=source_id, file_path=str(tmp_path / f"{source_id}.mp4"),
+            id=source_id, camera_id=camera_id, store_id=None, window_id="20260825_0900",
+            file_path=str(source_dir / f"{camera_id}_{source_id}.mp4"),
             started_at=event_ts - timedelta(minutes=10),
             ended_at=event_ts + timedelta(minutes=1),
         )
-        for source_id in (2, 1, 3)
+        for source_id, camera_id in [(2, 2), (1, 1), (3, 1)]
     ]
     for source in (entrance, own, unused):
         Path(source.file_path).write_bytes(b"synthetic source")
