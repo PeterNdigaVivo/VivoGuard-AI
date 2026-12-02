@@ -31,15 +31,17 @@ Everything is best-effort — a snapshot failure must never break alerting.
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from app.config import settings
 from app.tasks.celery_app import celery_app
-from app.utils.evidence_files import resolve_recording_source
+from app.utils.evidence_files import evidence_file_available, resolve_recording_source
 
 log = logging.getLogger(__name__)
 
@@ -98,19 +100,38 @@ def _alert_dir(store_id: int, alert_id: int) -> Path:
 
 
 def _save_jpeg(jpeg: bytes, *, store_id: int, alert_id: int, epoch_ts: int) -> str | None:
-    """Persist an already-encoded JPEG into the alert folder. Best-effort."""
-    try:
-        if not jpeg:
-            return None
-        d = _alert_dir(store_id, alert_id)
-        d.mkdir(parents=True, exist_ok=True)
-        out = d / f"store{store_id}_ts{epoch_ts}.jpg"
-        out.write_bytes(jpeg)
-        return str(out)
-    except Exception as e:
-        log.warning("alert filmstrip save failed store=%s alert=%s: %s",
-                    store_id, alert_id, e)
+    """Publish a complete JPEG once and return its path for indexing."""
+    if not jpeg:
         return None
+
+    staged = None
+    try:
+        directory = _alert_dir(store_id, alert_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        out = directory / f"store{store_id}_ts{epoch_ts}.jpg"
+        pending = directory / f".filmstrip-{uuid4().hex}.part"
+        with pending.open("xb") as handle:
+            staged = pending
+            handle.write(jpeg)
+
+        try:
+            os.link(staged, out)
+        except FileExistsError:
+            # A previous publication can be indexed after a worker retry.
+            if out.is_symlink() or not evidence_file_available(str(out)):
+                return None
+        return str(out)
+    except OSError as exc:
+        log.warning("alert filmstrip save failed store=%s alert=%s: %s",
+                    store_id, alert_id, type(exc).__name__)
+        return None
+    finally:
+        if staged is not None:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("alert filmstrip staging cleanup failed store=%s alert=%s: %s",
+                            store_id, alert_id, type(exc).__name__)
 
 
 def _append_path(alert_id: int, path: str) -> None:

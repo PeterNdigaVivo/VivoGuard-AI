@@ -13,6 +13,55 @@ from app.models import Alert, Camera, RecordingClip
 from app.tasks import alert_snapshots
 
 
+def test_filmstrip_save_keeps_first_published_bytes(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
+    path = tmp_path / "alert_snaps" / "5" / "7" / "store5_ts123.jpg"
+
+    assert alert_snapshots._save_jpeg(
+        b"first capture", store_id=5, alert_id=7, epoch_ts=123,
+    ) == str(path)
+    assert alert_snapshots._save_jpeg(
+        b"retry capture", store_id=5, alert_id=7, epoch_ts=123,
+    ) == str(path)
+
+    assert path.read_bytes() == b"first capture"
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_filmstrip_does_not_reindex_an_empty_existing_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
+    path = tmp_path / "alert_snaps" / "5" / "7" / "store5_ts123.jpg"
+    path.parent.mkdir(parents=True)
+    path.touch()
+
+    assert alert_snapshots._save_jpeg(
+        b"retry capture", store_id=5, alert_id=7, epoch_ts=123,
+    ) is None
+    assert path.read_bytes() == b""
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_filmstrip_failed_publication_exposes_no_partial_frame(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
+    path = tmp_path / "alert_snaps" / "5" / "7" / "store5_ts123.jpg"
+
+    def fail_publish(staged, destination):
+        assert staged.read_bytes() == b"complete capture"
+        assert staged.parent == path.parent
+        assert destination == path
+        assert not path.exists()
+        raise PermissionError
+
+    publish = Mock(side_effect=fail_publish)
+    monkeypatch.setattr(alert_snapshots.os, "link", publish)
+
+    assert alert_snapshots._save_jpeg(
+        b"complete capture", store_id=5, alert_id=7, epoch_ts=123,
+    ) is None
+    publish.assert_called_once()
+    assert list(path.parent.iterdir()) == []
+
+
 @pytest.mark.parametrize("has_recorded_frame", [True, False])
 def test_pre_event_frame_requires_recorded_footage(monkeypatch, has_recorded_frame):
     when = datetime(2026, 8, 25, 9, tzinfo=timezone.utc)
