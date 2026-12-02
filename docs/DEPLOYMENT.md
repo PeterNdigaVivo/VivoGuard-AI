@@ -71,6 +71,17 @@ nano .env                                 # set BOOTSTRAP_ADMIN_*, USE_GPU
 
 Brings up: **api · worker · streamer · frontend · postgres · redis · nginx** (7 containers, ~3 GB images, ~1 GB RAM idle).
 
+To check rollback image availability on the target host with the same Compose
+files and project as the release, run:
+
+```bash
+bash scripts/pin-rollback-images.sh --check api streamer worker-inference worker-alerts worker-training recorder frontend
+```
+
+The check reports unavailable images across all running application containers
+without adding tags. The deploy script verifies the same inventory before it
+tags rollback images or starts a build.
+
 ### 2.2 With MinIO (S3-compatible local store)
 
 If you need an S3 API for alert clip retention, recordings export, or

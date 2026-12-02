@@ -176,14 +176,18 @@ docker() {
     compose:ps)
       case "$6" in
         recorder) printf '%s\n' recorder-1 recorder-2 ;;
-        frontend) return 0 ;;
+        frontend)
+          [ "$ROLLBACK_SCENARIO" != "list_failure" ] || return 1
+          [ "$ROLLBACK_SCENARIO" != "multiple_missing" ] || printf '%s\n' frontend-1
+          return 0
+          ;;
         *) return 1 ;;
       esac
       ;;
     container:inspect)
       case "$5" in
         recorder-1) printf 'sha256:%s\n' "$first" ;;
-        recorder-2) printf 'sha256:%s\n' "$second" ;;
+        recorder-2|frontend-1) printf 'sha256:%s\n' "$second" ;;
         *) return 1 ;;
       esac
       ;;
@@ -193,7 +197,7 @@ docker() {
           printf 'sha256:%s\n' "$first"
           ;;
         sha256:"$second")
-          [ "$ROLLBACK_SCENARIO" != "missing_image" ] || return 1
+          case "$ROLLBACK_SCENARIO" in missing_image|multiple_missing) return 1 ;; esac
           printf 'sha256:%s\n' "$second"
           ;;
         vivoguard/rollback:recorder-"$second")
@@ -214,16 +218,24 @@ docker() {
 }
 export first second
 export -f docker
-bash scripts/pin-rollback-images.sh recorder frontend
+bash scripts/pin-rollback-images.sh ${ROLLBACK_CHECK:+--check} recorder frontend
 """
 
 
 @pytest.mark.parametrize(
-    ("scenario", "success", "tagged_second"),
-    [("match", True, True), ("missing_image", False, False), ("tag_mismatch", False, True)],
+    ("scenario", "check_only", "success", "expected_tags", "failed_services"),
+    [
+        ("match", False, True, 2, ()),
+        ("missing_image", False, False, 0, ("recorder",)),
+        ("multiple_missing", False, False, 0, ("recorder", "frontend")),
+        ("list_failure", False, False, 0, ("frontend",)),
+        ("tag_mismatch", False, False, 2, ()),
+        ("match", True, True, 0, ()),
+        ("multiple_missing", True, False, 0, ("recorder", "frontend")),
+    ],
 )
-def test_pin_rollback_uses_each_running_image_and_verifies_the_tag(
-    scenario, success, tagged_second,
+def test_rollback_inventory_completes_before_pinning(
+    scenario, check_only, success, expected_tags, failed_services,
 ):
     if BASH is None or not Path(BASH).is_file():
         pytest.skip("Bash is required by the Compose deployment scripts")
@@ -231,7 +243,11 @@ def test_pin_rollback_uses_each_running_image_and_verifies_the_tag(
     result = subprocess.run(
         [str(BASH), "-c", ROLLBACK_STUB],
         cwd=ROOT,
-        env={**os.environ, "ROLLBACK_SCENARIO": scenario},
+        env={
+            **os.environ,
+            "ROLLBACK_SCENARIO": scenario,
+            "ROLLBACK_CHECK": "1" if check_only else "",
+        },
         capture_output=True,
         text=True,
         timeout=20,
@@ -240,11 +256,19 @@ def test_pin_rollback_uses_each_running_image_and_verifies_the_tag(
 
     assert (result.returncode == 0) is success
     first, second = "a" * 64, "b" * 64
-    assert f"tag sha256:{first} vivoguard/rollback:recorder-{first}" in result.stdout
-    assert (f"tag sha256:{second} vivoguard/rollback:recorder-{second}" in result.stdout) is tagged_second
-    assert "frontend" not in result.stdout
+    tags = [line for line in result.stdout.splitlines() if line.startswith("tag ")]
+    assert len(tags) == expected_tags
+    if expected_tags:
+        assert tags == [
+            f"tag sha256:{first} vivoguard/rollback:recorder-{first}",
+            f"tag sha256:{second} vivoguard/rollback:recorder-{second}",
+        ]
     if not success:
         assert "Rollback preflight failed" in result.stderr
+    for service in failed_services:
+        assert service in result.stderr
+    if check_only and success:
+        assert "Rollback image availability check passed" in result.stdout
 
 
 def test_deploy_pins_rollback_images_before_building_or_migrating():
