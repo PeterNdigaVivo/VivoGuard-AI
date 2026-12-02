@@ -6,17 +6,18 @@ disciplinary conclusions.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.models import (
     Alert, AssuranceCase, Camera, CriticalZoneRequirement, DetectionEvent,
     OperationalEvent, RecordingClip, RiskReview, Store, Zone,
 )
 from app.risk.scoring import risk_band, score_operational_event
+from app.utils.evidence_files import alert_clip_file, alert_snapshot_file
 
 OPEN_STATUSES = ("open", "investigating", "pending_human_review")
 POS_EVENT_TYPES = {"refund", "void", "discount", "no_sale", "high_value_transaction"}
@@ -93,29 +94,19 @@ def ensure_aware(value: datetime) -> datetime:
 def _alert_has_retrievable_evidence(
     alert: Alert, event: DetectionEvent,
 ) -> bool:
-    """Return whether any canonical alert evidence is still viewable.
+    """Apply the same source and integrity checks as the alert media routes."""
+    root = settings.recordings_dir
+    if alert_snapshot_file(event.thumbnail_path, recordings_dir=root) is not None:
+        return True
+    if any(alert_snapshot_file(path, recordings_dir=root, filmstrip_alert_id=alert.id)
+           for path in (alert.snapshot_paths or [])):
+        return True
 
-    Recorder clips were historically written to ``event.extra`` while newer
-    detectors may use ``event.clip_path``. Immediate snapshots live on the
-    event and filmstrips live on the alert. A stored path is not sufficient:
-    retention may already have removed the file, so assurance must verify the
-    filesystem before declaring evidence available.
-    """
-    candidates = [
-        event.clip_path,
-        (event.extra or {}).get("alert_clip_path"),
-        event.thumbnail_path,
-        *(alert.snapshot_paths or []),
-    ]
-    for candidate in candidates:
-        if not candidate:
-            continue
-        try:
-            if Path(str(candidate)).is_file():
-                return True
-        except (OSError, TypeError, ValueError):
-            continue
-    return False
+    extra = event.extra or {}
+    return alert_clip_file(
+        extra.get("alert_clip_path"), alert_id=alert.id, recordings_dir=root,
+        expected_sha256=extra.get("alert_clip_sha256"),
+    ) is not None
 
 
 def store_is_open(store: Store, at: datetime) -> bool:

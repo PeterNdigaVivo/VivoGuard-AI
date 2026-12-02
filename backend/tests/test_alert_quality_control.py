@@ -496,7 +496,8 @@ def test_historical_backlog_counts_only_actionable_alerts(db):
     assert routine_alert.status == actionable_alert.status == "new"
 
 
-def test_recorder_clip_clears_false_missing_evidence_case(db, tmp_path):
+def test_verified_recorder_clip_clears_missing_evidence_case(db, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
     cam = _camera(db)
     alert, event = _alert(db, cam, age_minutes=1)
     now = datetime.now(timezone.utc)
@@ -506,16 +507,65 @@ def test_recorder_clip_clears_false_missing_evidence_case(db, tmp_path):
     assert case.evidence["issues"] == ["evidence_missing"]
     assert case.status == "open"
 
-    clip = tmp_path / "incident.mp4"
-    clip.write_bytes(b"playable evidence")
-    event.extra = {"alert_clip_path": str(clip)}
+    clip = tmp_path / "alert_clips" / f"{alert.id}.mp4"
+    clip.parent.mkdir()
+    verified_bytes = b"verified recording"
+    clip.write_bytes(b"unexpected recording")
+    event.extra = {
+        "alert_clip_path": str(clip),
+        "alert_clip_sha256": sha256(verified_bytes).hexdigest(),
+    }
     db.commit()
 
+    assert create_alert_quality_cases(db, now=now) == 1
+    assert case.status == "open"
+
+    clip.write_bytes(verified_bytes)
     assert create_alert_quality_cases(db, now=now) == 0
     db.flush()
     db.refresh(case)
     assert case.status == "resolved"
     assert case.resolved_at is not None
+    assert alert.status == "new"
+
+
+@pytest.mark.parametrize(("kind", "playable"), [
+    ("thumbnail", True),
+    ("empty_thumbnail", False),
+    ("filmstrip", True),
+    ("other_alert_filmstrip", False),
+    ("legacy_clip", True),
+    ("other_alert_clip", False),
+    ("clip_column_only", False),
+])
+def test_quality_cases_require_playable_alert_evidence(db, monkeypatch, tmp_path, kind, playable):
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
+    alert, event = _alert(db, _camera(db), age_minutes=1)
+
+    if kind.endswith("thumbnail"):
+        path = tmp_path / "snapshots" / "event.jpg"
+        event.thumbnail_path = str(path)
+    elif kind.endswith("filmstrip"):
+        owner = alert.id if kind == "filmstrip" else alert.id + 1
+        path = tmp_path / "alert_snaps" / "1" / str(owner) / "frame.jpg"
+        alert.snapshot_paths = [str(path)]
+    else:
+        owner = alert.id + 1 if kind == "other_alert_clip" else alert.id
+        path = tmp_path / "alert_clips" / f"{owner}.mp4"
+        if kind == "clip_column_only":
+            event.clip_path = str(path)
+        else:
+            event.extra = {"alert_clip_path": str(path)}
+
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"" if kind == "empty_thumbnail" else b"synthetic evidence")
+    db.commit()
+
+    count = create_alert_quality_cases(db, now=datetime.now(timezone.utc))
+
+    assert count == (0 if playable else 1)
+    if not playable:
+        assert db.query(AssuranceCase).one().evidence["issues"] == ["evidence_missing"]
     assert alert.status == "new"
 
 
