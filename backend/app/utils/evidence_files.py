@@ -15,6 +15,18 @@ def evidence_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def evidence_digest_matches(path: Path, expected_sha256: object) -> bool:
+    """Check a recorded digest, allowing legacy evidence with no stored digest."""
+    if expected_sha256 is None:
+        return True
+    if not isinstance(expected_sha256, str) or len(expected_sha256) != 64:
+        return False
+    try:
+        return evidence_sha256(path) == expected_sha256.lower()
+    except OSError:
+        return False
+
+
 def evidence_file_available(path: object) -> bool:
     if not isinstance(path, str) or not path:
         return False
@@ -46,15 +58,16 @@ def alert_clip_file(
     resolved = resolve_alert_clip_path(path, alert_id=alert_id, recordings_dir=recordings_dir)
     if resolved is None or not evidence_file_available(str(resolved)):
         return None
-    if expected_sha256 is not None:
-        if not isinstance(expected_sha256, str) or len(expected_sha256) != 64:
-            return None
-        try:
-            if evidence_sha256(resolved) != expected_sha256.lower():
-                return None
-        except OSError:
-            return None
-    return resolved
+    return resolved if evidence_digest_matches(resolved, expected_sha256) else None
+
+
+def resolve_recall_sample_path(case_id: int, *, recordings_dir: str) -> Path | None:
+    """Resolve a sample's own path for publication or playback."""
+    try:
+        expected = Path(recordings_dir).resolve() / "recall_samples" / f"{case_id}.mp4"
+        return expected if expected.resolve() == expected else None
+    except (OSError, ValueError, RuntimeError):
+        return None
 
 
 def alert_snapshot_file(

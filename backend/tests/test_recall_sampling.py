@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -9,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.api.operations import (
     RecallSampleBatchIn, RecallSampleReviewIn, generate_recall_samples,
-    list_cases, review_recall_sample,
+    list_cases, recall_sample_clip, review_recall_sample,
 )
 from app.database import Base
 from app.models import (
@@ -206,10 +207,15 @@ def test_recall_extraction_writes_only_to_bounded_review_directory(
             assert case.status == "evidence_unavailable"
             assert db.query(GovernanceAuditLog).filter_by(action="recall_sample.extracted").count() == 0
             assert not published.exists()
-            assert not published.with_suffix(".tmp.mp4").exists()
+            assert not list(published.parent.iterdir())
             return
         assert case.evidence["extraction_status"] == "ready"
         assert case.status == "pending_primary_review"
+        digest = sha256(b"bounded-sample").hexdigest()
+        assert case.evidence["clip_sha256"] == digest
+        audit = db.query(GovernanceAuditLog).filter_by(action="recall_sample.extracted").one()
+        assert audit.details["clip_sha256"] == digest
+        assert recall_sample_clip(case_id, db=db, _user=None).path == published
     assert published.read_bytes() == b"bounded-sample"
 
     extract_recall_sample.run(case_id)
@@ -229,6 +235,38 @@ def test_recall_extraction_writes_only_to_bounded_review_directory(
         assert db.query(GovernanceAuditLog).filter_by(action="recall_sample.extracted").count() == 1
     assert len(encodes) == 1
     assert published.read_bytes() == b"bounded-sample"
+
+
+@pytest.mark.parametrize("scenario", ["legacy", "verified", "changed", "invalid_digest", "alias"])
+def test_recall_playback_requires_its_own_intact_clip(tmp_path, monkeypatch, scenario):
+    monkeypatch.setattr("app.api.operations.settings.recordings_dir", str(tmp_path))
+    directory = tmp_path / "recall_samples"
+    directory.mkdir()
+    clip = directory / "11.mp4"
+    original = b"original sample"
+    if scenario == "alias":
+        other = directory / "12.mp4"
+        other.write_bytes(original)
+        try:
+            clip.symlink_to(other)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("Windows denied symbolic-link creation")
+            raise
+    else:
+        clip.write_bytes(b"modified sample" if scenario == "changed" else original)
+    evidence = {"extraction_status": "ready"}
+    if scenario != "legacy":
+        evidence["clip_sha256"] = "invalid" if scenario == "invalid_digest" else sha256(original).hexdigest()
+    db = Mock()
+    db.get.return_value = SimpleNamespace(id=11, case_type="recall_sample", evidence=evidence)
+
+    if scenario in {"legacy", "verified"}:
+        assert recall_sample_clip(11, db=db, _user=None).path == clip
+    else:
+        with pytest.raises(HTTPException) as exc:
+            recall_sample_clip(11, db=db, _user=None)
+        assert exc.value.status_code == 404
 
 
 def test_verified_random_sample_creates_missed_event_without_training():

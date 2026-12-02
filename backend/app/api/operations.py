@@ -32,6 +32,9 @@ from app.operations.assurance import (
     create_alert_quality_cases, create_lone_worker_cases, upsert_case,
 )
 from app.simulation.runner import missing_feedback_fields
+from app.utils.evidence_files import (
+    evidence_digest_matches, evidence_file_available, resolve_recall_sample_path,
+)
 
 router = APIRouter(prefix="/operations", tags=["operations-assurance"])
 
@@ -626,11 +629,14 @@ def recall_sample_clip(case_id: int, db: Session = Depends(get_db),
     case = db.get(AssuranceCase, case_id)
     if not case or case.case_type != "recall_sample":
         raise HTTPException(404, "recall sample not found")
-    if (case.evidence or {}).get("extraction_status") != "ready":
+    evidence = case.evidence or {}
+    if evidence.get("extraction_status") != "ready":
         raise HTTPException(409, "recall sample clip is not ready")
-    root = (Path(settings.recordings_dir) / "recall_samples").resolve()
-    path = (root / f"{case.id}.mp4").resolve()
-    if path.parent != root or not path.is_file():
+    path = resolve_recall_sample_path(case.id, recordings_dir=settings.recordings_dir)
+    if (
+        path is None or not evidence_file_available(str(path))
+        or not evidence_digest_matches(path, evidence.get("clip_sha256"))
+    ):
         raise HTTPException(404, "recall sample clip is unavailable")
     return FileResponse(path, media_type="video/mp4",
                         filename=f"recall_sample_{case.id}.mp4")

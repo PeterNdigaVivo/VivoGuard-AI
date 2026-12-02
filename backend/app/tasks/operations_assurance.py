@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import time
 from datetime import datetime, timedelta, timezone
+from tempfile import TemporaryDirectory
 
 from app.database import SessionLocal
 from app.models import AssuranceCase, GovernanceAuditLog, OperationalEvent, RiskReview
@@ -14,7 +15,9 @@ from app.operations.assurance import (
 )
 from app.tasks.celery_app import celery_app
 from app.config import settings
-from app.utils.evidence_files import encoded_video_duration_seconds
+from app.utils.evidence_files import (
+    encoded_video_duration_seconds, evidence_sha256, resolve_recall_sample_path,
+)
 
 log = logging.getLogger(__name__)
 
@@ -95,48 +98,49 @@ def extract_recall_sample(case_id: int):
         clip = db.get(RecordingClip, evidence.get("recording_clip_id"))
         recordings_root = Path(settings.recordings_dir).resolve()
         source = Path(clip.file_path).resolve() if clip and clip.file_path else None
-        out_root = (recordings_root / "recall_samples").resolve()
-        out = (out_root / f"{case.id}.mp4").resolve()
+        out = resolve_recall_sample_path(case.id, recordings_dir=settings.recordings_dir)
         if (source is None or not source.is_file()
-                or recordings_root not in source.parents
-                or out.parent != out_root):
+                or recordings_root not in source.parents or out is None):
             evidence["extraction_status"] = "source_unavailable"
             case.evidence = evidence
             case.status = "evidence_unavailable"
             db.commit()
             return
-        out_root.mkdir(parents=True, exist_ok=True)
-        temp = out.with_suffix(".tmp.mp4")
+        out.parent.mkdir(parents=True, exist_ok=True)
         duration_seconds = int(evidence["duration_seconds"])
-        cmd = [
-            "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
-            "-ss", str(int(evidence["offset_seconds"])), "-i", str(source),
-            "-t", str(duration_seconds),
-            "-c:v", "libx264", "-preset", "veryfast", "-an",
-            "-movflags", "+faststart", str(temp),
-        ]
         try:
-            completed = subprocess.run(
-                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=180, check=False,
-            )
-            if completed.returncode != 0 or not temp.is_file() or temp.stat().st_size == 0:
-                raise RuntimeError(f"ffmpeg exited {completed.returncode}")
-            video_duration = encoded_video_duration_seconds(temp)
-            # Allow one second for frame rounding at the end of the clip.
-            if video_duration is None or video_duration + 1 < duration_seconds:
-                raise RuntimeError("encoded video did not cover the requested sample window")
-            os.replace(temp, out)
+            with TemporaryDirectory(dir=out.parent, prefix=f".{case.id}-") as staging:
+                temp = Path(staging) / out.name
+                cmd = [
+                    "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+                    "-ss", str(int(evidence["offset_seconds"])), "-i", str(source),
+                    "-t", str(duration_seconds),
+                    "-c:v", "libx264", "-preset", "veryfast", "-an",
+                    "-movflags", "+faststart", str(temp),
+                ]
+                completed = subprocess.run(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=180, check=False,
+                )
+                clip_bytes = temp.stat().st_size if temp.is_file() else 0
+                if completed.returncode != 0 or not clip_bytes:
+                    raise RuntimeError(f"ffmpeg exited {completed.returncode}")
+                video_duration = encoded_video_duration_seconds(temp)
+                # Allow one second for frame rounding at the end of the clip.
+                if video_duration is None or video_duration + 1 < duration_seconds:
+                    raise RuntimeError("encoded video did not cover the requested sample window")
+                clip_sha256 = evidence_sha256(temp)
+                os.replace(temp, out)
             evidence["extraction_status"] = "ready"
-            evidence["clip_bytes"] = out.stat().st_size
+            evidence["clip_bytes"] = clip_bytes
+            evidence["clip_sha256"] = clip_sha256
             case.evidence = evidence
             case.status = "pending_primary_review"
             db.add(GovernanceAuditLog(
                 action="recall_sample.extracted", entity_type="assurance_case",
-                entity_id=str(case.id), details={"clip_bytes": out.stat().st_size},
+                entity_id=str(case.id), details={"clip_bytes": clip_bytes, "clip_sha256": clip_sha256},
             ))
         except Exception as exc:
-            temp.unlink(missing_ok=True)
             evidence["extraction_status"] = "failed"
             evidence["extraction_error"] = str(exc)[:128]
             case.evidence = evidence
