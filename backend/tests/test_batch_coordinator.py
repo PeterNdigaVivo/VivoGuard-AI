@@ -139,6 +139,7 @@ def test_shadow_process_records_telemetry_without_emitting_results(monkeypatch):
     assert payload["mode"] == "shadow"
     assert payload["authoritative"] is False
     assert payload["frames_processed"] == 2
+    assert payload["frames_by_camera"] == {"1": 1, "2": 1}
     assert payload["cameras_served"] == 2
     assert payload["served_camera_ids"] == [1, 2]
     assert payload["detections_observed_not_emitted"] == 1
@@ -164,3 +165,22 @@ def test_shadow_failure_does_not_mark_frames_processed(monkeypatch):
     assert coordinator.process_once(now=100.0) == 0
     assert coordinator.last_processed_ts == {}
     assert coordinator.errors == 1
+    payload, _ = coordinator.redis.values[coordinator_module.HEALTH_KEY]
+    assert payload["frames_by_camera"] == {}
+    assert payload["served_camera_ids"] == []
+
+
+def test_bad_jpeg_is_not_counted_as_successful_shadow_service():
+    coordinator = BatchShadowCoordinator()
+    coordinator.redis = _Redis()
+    coordinator.buffer = _Buffer()
+    coordinator.buffer.jpeg = b"not a JPEG"
+    coordinator.specs = {1: ("model.pt", 1)}
+    coordinator.last_refresh = 100.0
+
+    assert coordinator.process_once(now=100.0) == 0
+    assert coordinator.last_processed_ts == {1: 1.0}
+    payload, _ = coordinator.redis.values[coordinator_module.HEALTH_KEY]
+    assert payload["frames_processed"] == 0
+    assert payload["frames_by_camera"] == {}
+    assert payload["cameras_served"] == 0

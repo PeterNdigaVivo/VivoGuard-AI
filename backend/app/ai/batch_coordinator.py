@@ -135,6 +135,7 @@ class BatchShadowCoordinator:
         self.scheduler = WeightedFairBatchScheduler()
         self.specs: dict[int, tuple[str, int]] = {}
         self.last_processed_ts: dict[int, float] = {}
+        self.frames_by_camera: dict[int, int] = defaultdict(int)
         self.last_refresh = 0.0
         self.started = time.time()
         self.batches = 0
@@ -165,8 +166,9 @@ class BatchShadowCoordinator:
         self.specs = specs
         active = set(specs)
         self.scheduler.prune(active)
-        for camera_id in set(self.last_processed_ts) - active:
-            self.last_processed_ts.pop(camera_id, None)
+        for mapping in (self.last_processed_ts, self.frames_by_camera):
+            for camera_id in set(mapping) - active:
+                del mapping[camera_id]
         self.last_refresh = now
 
     def candidates(self) -> list[BatchCandidate]:
@@ -247,6 +249,7 @@ class BatchShadowCoordinator:
         self.frames += len(selected)
         for candidate in selected:
             self.last_processed_ts[candidate.camera_id] = candidate.frame_ts
+            self.frames_by_camera[candidate.camera_id] += 1
         detections = sum(len(result) for result in results)
         self.detections += detections
         self.write_health(
@@ -262,18 +265,22 @@ class BatchShadowCoordinator:
         active = set(self.specs)
         latencies = list(self.latencies_ms)
         per_frame_latencies = list(self.per_frame_latencies_ms)
+        served = sorted(self.frames_by_camera.keys() & active)
         payload = {
             "mode": "shadow",
             "authoritative": False,
             "last_run_ts": now,
             "uptime_seconds": round(max(0.0, now - self.started), 1),
             "configured_cameras": len(active),
-            "cameras_served": len(set(self.last_processed_ts) & active),
-            "served_camera_ids": sorted(set(self.last_processed_ts) & active),
+            "cameras_served": len(served),
+            "served_camera_ids": served,
             "fresh_candidates": candidates,
             "batch_size_limit": int(settings.inference_batch_size),
             "batches_processed": self.batches,
             "frames_processed": self.frames,
+            "frames_by_camera": {
+                str(camera_id): self.frames_by_camera[camera_id] for camera_id in served
+            },
             "detections_observed_not_emitted": self.detections,
             "errors": self.errors,
             "p50_batch_ms": round(statistics.median(latencies), 2) if latencies else None,

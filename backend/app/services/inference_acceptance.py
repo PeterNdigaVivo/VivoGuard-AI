@@ -140,6 +140,20 @@ def evaluate_capacity_acceptance(
         f">= {required_frames if required_frames is not None else 'unknown'}",
     )
 
+    counts = (shadow or {}).get("frames_by_camera")
+    counts = counts if isinstance(counts, dict) else {}
+    below_minimum = []
+    for camera_id in sorted(fresh_ids):
+        count = counts.get(str(camera_id))
+        if type(count) is not int or count < thresholds.min_frames_per_camera:
+            below_minimum.append(camera_id)
+    add(
+        "minimum_frames_per_fresh_camera",
+        bool(fresh_ids) and not below_minimum,
+        {"cameras_below_minimum": below_minimum},
+        f">= {thresholds.min_frames_per_camera} successful frames per fresh camera",
+    )
+
     p95 = _number((shadow or {}).get("p95_per_frame_ms"))
     add(
         "shadow_p95_per_frame",

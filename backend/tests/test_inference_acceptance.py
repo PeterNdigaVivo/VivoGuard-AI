@@ -35,6 +35,7 @@ def _shadow():
         "cameras_served": 58,
         "served_camera_ids": list(range(1, 59)),
         "frames_processed": 5800,
+        "frames_by_camera": {str(camera_id): 100 for camera_id in range(1, 59)},
         "p95_per_frame_ms": 120,
         "max_camera_schedule_wait_seconds": 1.5,
     }
@@ -74,6 +75,44 @@ def test_capacity_fails_when_one_fresh_camera_is_starved():
         if item["name"] == "all_fresh_cameras_served"
     )
     assert check["passed"] is False
+
+
+@pytest.mark.parametrize("reported_count", [1, None, True, 100.0])
+def test_capacity_fails_when_total_frames_hide_a_per_camera_shortfall(reported_count):
+    shadow = _shadow()
+    shadow["frames_by_camera"]["1"] = 200
+    shadow["frames_by_camera"]["58"] = reported_count
+
+    result = evaluate_capacity_acceptance(
+        _authoritative(),
+        shadow,
+        now=NOW,
+        baseline={"cameras_reporting": 58, "frames": 10000},
+        thresholds=THRESHOLDS,
+    )
+
+    assert result["capacity_gate_passed"] is False
+    checks = {check["name"]: check for check in result["checks"]}
+    assert checks["minimum_shadow_frames"]["passed"] is True
+    per_camera = checks["minimum_frames_per_fresh_camera"]
+    assert per_camera["passed"] is False
+    assert per_camera["actual"]["cameras_below_minimum"] == [58]
+
+
+def test_legacy_shadow_aggregate_cannot_prove_per_camera_capacity():
+    shadow = _shadow()
+    del shadow["frames_by_camera"]
+
+    result = evaluate_capacity_acceptance(
+        _authoritative(),
+        shadow,
+        now=NOW,
+        baseline={"cameras_reporting": 58, "frames": 10000},
+        thresholds=THRESHOLDS,
+    )
+
+    assert result["status"] == "failed"
+    assert result["capacity_gate_passed"] is False
 
 
 def test_capacity_is_pending_without_shadow_telemetry():
