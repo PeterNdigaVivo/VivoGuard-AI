@@ -58,7 +58,7 @@ def test_recovery_command_exit_code(fresh):
 @pytest.mark.parametrize(("offset", "expected"), [(-1, 1), (0, 1), (0.5, 1), (1.25, 0)])
 def test_recovery_command_requires_heartbeat_after_service_recreation(offset, expected):
     cutoff = int(time.time()) - 5
-    heartbeat = {**HEALTH, "last_run_ts": cutoff + offset}
+    heartbeat = {**HEALTH, "last_run_ts": cutoff + offset, "standard_cameras_overdue": 0}
     command = [
         sys.executable, "-B", "-m", "app.utils.inference_recovery", "--after", str(cutoff),
     ]
@@ -71,10 +71,41 @@ def test_recovery_command_requires_heartbeat_after_service_recreation(offset, ex
     assert result.stderr == ""
 
 
+@pytest.mark.parametrize(("metrics", "recovered"), [
+    ({"standard_cameras_overdue": 0}, True),
+    ({}, False),
+    ({"standard_cameras_overdue": 1}, False),
+    ({"standard_cameras_overdue": None}, False),
+    ({"standard_cameras_overdue": False}, False),
+    ({"standard_cameras_overdue": -1}, False),
+    ({"standard_cameras_overdue": 0, "cameras_actively_inferencing": 9}, False),
+    ({
+        "standard_cameras_overdue": 0, "cameras_total": 0,
+        "cameras_fresh": 0, "cameras_actively_inferencing": 0,
+    }, True),
+])
+def test_recovery_after_recreation_requires_both_inference_slas(metrics, recovered):
+    health = {**HEALTH, **metrics}
+    assert inference_recovered(health, now=NOW, after=970) is recovered
+
+
+def test_recovery_after_recreation_rejects_standard_overdue_via_cli():
+    cutoff = int(time.time()) - 5
+    heartbeat = {**HEALTH, "last_run_ts": cutoff + 2, "standard_cameras_overdue": 1}
+    command = [sys.executable, "-B", "-m", "app.utils.inference_recovery", "--after", str(cutoff)]
+    result = subprocess.run(
+        command, input=json.dumps(heartbeat), text=True, capture_output=True,
+        cwd=Path(__file__).resolve().parents[1], timeout=10, check=False,
+    )
+    assert result.returncode == 1
+    assert result.stdout == result.stderr == ""
+
+
 def test_recovery_summary_prints_only_known_aggregate_fields():
     heartbeat = {
         **HEALTH, "last_run_ts": "invalid-timestamp", "cameras_fresh": "opaque-value",
-        "inference_queue_depth": 3, "fresh_camera_ids": [199], "details": "private detail",
+        "inference_queue_depth": 3, "standard_cameras_overdue": 2,
+        "standard_camera_ids_overdue": [199, 299], "details": "private detail",
     }
     command = [sys.executable, "-B", "-m", "app.utils.inference_recovery", "--summary"]
     result = subprocess.run(
@@ -88,6 +119,7 @@ def test_recovery_summary_prints_only_known_aggregate_fields():
         "cameras_fresh": None,
         "cameras_actively_inferencing": 2,
         "critical_cameras_overdue": 0,
+        "standard_cameras_overdue": 2,
         "inference_queue_depth": 3,
     }
 

@@ -113,8 +113,8 @@ done
 # application tier was recreated.  In particular, restarting the streamer can
 # temporarily empty the frame buffer and create a fleet-wide observation gap.
 # Do not declare the release complete until the authoritative supervisor
-# breadcrumb is fresh, every latency-critical camera is inside its SLA, and a
-# configured fleet has both fresh frames and an active inference worker.
+# heartbeat is fresh, both critical and standard cameras meet their SLA,
+# and a configured fleet has fresh frames and active inference.
 # Also require a current recorder heartbeat and evidence of recording when
 # an enabled recorder is in an active window with cameras scheduled.
 echo "→ waiting for inference and recording recovery"

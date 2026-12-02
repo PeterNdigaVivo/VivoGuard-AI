@@ -35,6 +35,11 @@ def inference_recovered(health: object, *, now: float, after: int | None = None)
         return False
     if overdue != 0:
         return False
+    if after is not None:
+        # A new supervisor must prove the ordinary-camera SLA recovered too.
+        standard_overdue = health.get("standard_cameras_overdue")
+        if type(standard_overdue) is not int or standard_overdue != 0 or active > fresh:
+            return False
     if total == 0:
         return fresh == 0 and active == 0
     return 0 < fresh <= total and 0 < active <= total
@@ -90,7 +95,7 @@ def recovery_summary(health: dict, *, now: float) -> dict:
     summary = {"heartbeat_age_seconds": round(age, 1) if age is not None else None}
     for field in (
         "cameras_total", "cameras_fresh", "cameras_actively_inferencing",
-        "critical_cameras_overdue", "inference_queue_depth",
+        "critical_cameras_overdue", "standard_cameras_overdue", "inference_queue_depth",
     ):
         count = health.get(field)
         summary[field] = count if type(count) is int and count >= 0 else None
