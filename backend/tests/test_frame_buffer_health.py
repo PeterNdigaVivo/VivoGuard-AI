@@ -1,7 +1,9 @@
 import json
 import os
+from contextlib import nullcontext
+from hashlib import sha256
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import redis
@@ -21,6 +23,48 @@ def test_health_update_sends_only_status_fields_in_one_redis_operation(monkeypat
     assert json.loads(raw_patch) == {"fps": 1.23, "last_health_at": 100.0, "error": None}
     redis_client.get.assert_not_called()
     redis_client.set.assert_not_called()
+
+
+def test_frame_and_its_metadata_are_written_in_one_transaction(monkeypatch):
+    redis_client = Mock()
+    pipeline = Mock()
+    redis_client.pipeline.return_value = nullcontext(pipeline)
+    monkeypatch.setattr(frame_buffer, "time", SimpleNamespace(time=lambda: 100.0))
+    jpeg = b"synthetic JPEG"
+
+    frame_buffer.FrameBuffer(redis_client).push_frame(7, jpeg, ttl=19)
+
+    redis_client.pipeline.assert_called_once_with(transaction=True)
+    assert pipeline.mock_calls == [
+        call.set("vg:frame:7", jpeg, ex=19),
+        call.set("vg:frame-meta:7", f"100.0:{sha256(jpeg).hexdigest()}", ex=19),
+        call.execute(),
+    ]
+    redis_client.publish.assert_called_once_with("vg:pub:frames:7", jpeg)
+    redis_client.set.assert_not_called()
+
+
+@pytest.mark.parametrize(("jpeg", "timestamp", "metadata_present", "available"), [
+    (b"original JPEG", b"100.0", True, True),
+    (b"later legacy JPEG", b"100.0", True, False),
+    (b"original JPEG", b"100.0", False, False),
+    (b"original JPEG", b"NaN", True, False),
+    (b"original JPEG", b"bad value", True, False),
+    (b"original JPEG", b"0", True, False),
+    (None, b"100.0", True, False),
+])
+def test_timestamped_read_requires_matching_frame_metadata(
+    jpeg, timestamp, metadata_present, available,
+):
+    redis_client = Mock()
+    metadata = timestamp + b":" + sha256(b"original JPEG").hexdigest().encode()
+    redis_client.mget.return_value = [jpeg, metadata if metadata_present else None]
+
+    result = frame_buffer.FrameBuffer(redis_client).latest_timestamped_jpeg(7)
+
+    assert result == ((100.0, jpeg) if available else None)
+    redis_client.mget.assert_called_once_with(["vg:frame:7", "vg:frame-meta:7"])
+    redis_client.get.assert_not_called()
 
 
 @pytest.fixture
@@ -69,6 +113,7 @@ def test_status_update_preserves_frame_published_during_update(isolated_redis, m
         "error": None,
     }
     assert writer.latest_jpeg(camera_id, prefer_overlay=False) == b"synthetic-jpeg"
+    assert writer.latest_timestamped_jpeg(camera_id) == (100.0, b"synthetic-jpeg")
     assert 0 < isolated_redis.ttl(health_key) <= frame_buffer.HEALTH_TTL_SECONDS
 
 

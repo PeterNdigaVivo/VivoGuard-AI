@@ -163,12 +163,12 @@ def _redis_frame(camera_id: int, target: datetime) -> bytes | None:
         return None
     try:
         from app.stream.frame_buffer import FrameBuffer
-        frames = FrameBuffer()
-        frame_at = float((frames.health(camera_id) or {}).get("last_frame_at"))
-        if not earliest <= frame_at <= time.time():
+        recorded = FrameBuffer().latest_timestamped_jpeg(camera_id)
+        if recorded is None:
             return None
-        jpeg = frames.latest_jpeg(camera_id, prefer_overlay=False)
-        return jpeg if time.time() <= latest else None
+        frame_at, jpeg = recorded
+        read_at = time.time()
+        return jpeg if earliest <= frame_at <= read_at <= latest else None
     except Exception:
         return None
 

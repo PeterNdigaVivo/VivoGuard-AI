@@ -2,6 +2,7 @@
 
 Per-camera storage layout:
   vg:frame:{camera_id}        — latest JPEG (TTL 30s); used by snapshot endpoints
+  vg:frame-meta:{camera_id}   — timestamp and digest of that JPEG, same TTL
   vg:health:{camera_id}       — JSON with fps + last_health_at + last_frame_at + error
   channel: vg:pub:frames:{id} — pub/sub stream of JPEG bytes for live MJPEG
 
@@ -16,7 +17,9 @@ Two semantically distinct timestamps in `health`:
 """
 from __future__ import annotations
 import json
+import math
 import time
+from hashlib import sha256
 from typing import Optional
 
 import redis
@@ -58,15 +61,19 @@ class FrameBuffer:
 
     # ----- write path (streamer) -----
     def push_frame(self, camera_id: int, jpeg: bytes, *, ttl: int = 30) -> None:
-        key = f"vg:frame:{camera_id}".encode()
-        self.r.set(key, jpeg, ex=ttl)
+        frame_at = time.time()
+        metadata = f"{frame_at}:{sha256(jpeg).hexdigest()}"
+        with self.r.pipeline(transaction=True) as pipe:
+            pipe.set(f"vg:frame:{camera_id}", jpeg, ex=ttl)
+            pipe.set(f"vg:frame-meta:{camera_id}", metadata, ex=ttl)
+            pipe.execute()
         try:
             self.r.publish(f"vg:pub:frames:{camera_id}", jpeg)
         except Exception:
             pass
         # Bump last_frame_at on the health record so the dashboard
         # knows we have a real frame, not just a status write.
-        self._merge_health(camera_id, {"last_frame_at": time.time()})
+        self._merge_health(camera_id, {"last_frame_at": frame_at})
 
     def update_health(self, camera_id: int, *, fps: float,
                       error: Optional[str] = None) -> None:
@@ -101,6 +108,25 @@ class FrameBuffer:
             if overlay:
                 return overlay
         return self.r.get(f"vg:frame:{camera_id}".encode())
+
+    def latest_timestamped_jpeg(self, camera_id: int) -> tuple[float, bytes] | None:
+        """Return the raw JPEG and its own timestamp for evidence capture."""
+        jpeg, metadata = self.r.mget([
+            f"vg:frame:{camera_id}", f"vg:frame-meta:{camera_id}",
+        ])
+        if not jpeg or not metadata:
+            return None
+        try:
+            timestamp, digest = metadata.split(b":", 1)
+            frame_at = float(timestamp)
+        except (TypeError, ValueError):
+            return None
+        # An older streamer can still write JPEGs without updating metadata
+        # during rollback. Verify the exact bytes before trusting the timestamp.
+        if (not math.isfinite(frame_at) or frame_at <= 0
+                or sha256(jpeg).hexdigest().encode() != digest):
+            return None
+        return frame_at, jpeg
 
     def health(self, camera_id: int) -> dict | None:
         raw = self.r.get(f"vg:health:{camera_id}")

@@ -230,19 +230,33 @@ def test_live_frame_must_be_close_to_the_scheduled_time(monkeypatch, task_delay,
     target = datetime(2026, 8, 25, 9, tzinfo=timezone.utc)
     timestamp = target.timestamp()
     frames = Mock()
-    frames.health.return_value = {
-        "last_frame_at": timestamp + frame_delay if frame_delay is not None else None,
-    }
-    frames.latest_jpeg.return_value = b"live JPEG"
+    frames.latest_timestamped_jpeg.return_value = (
+        (timestamp + frame_delay, b"live JPEG") if frame_delay is not None else None
+    )
     monkeypatch.setattr("app.stream.frame_buffer.FrameBuffer", lambda: frames)
     monkeypatch.setattr(alert_snapshots.time, "time", lambda: timestamp + task_delay)
 
     assert alert_snapshots._redis_frame(6, target) == expected
 
-    if expected:
-        frames.latest_jpeg.assert_called_once_with(6, prefer_overlay=False)
+    if task_delay <= alert_snapshots.FILMSTRIP_LIVE_TOLERANCE_SECONDS:
+        frames.latest_timestamped_jpeg.assert_called_once_with(6)
     else:
-        frames.latest_jpeg.assert_not_called()
+        frames.latest_timestamped_jpeg.assert_not_called()
+
+
+def test_live_frame_is_rejected_if_the_read_finishes_after_its_window(monkeypatch):
+    target = datetime(2026, 8, 25, 9, tzinfo=timezone.utc)
+    timestamp = target.timestamp()
+    frames = Mock()
+    frames.latest_timestamped_jpeg.return_value = (timestamp, b"live JPEG")
+    monkeypatch.setattr("app.stream.frame_buffer.FrameBuffer", lambda: frames)
+    monkeypatch.setattr(
+        alert_snapshots, "time",
+        SimpleNamespace(time=Mock(side_effect=[timestamp + 1, timestamp + 4])),
+    )
+
+    assert alert_snapshots._redis_frame(6, target) is None
+    frames.latest_timestamped_jpeg.assert_called_once_with(6)
 
 
 def test_filmstrip_append_preserves_a_parallel_update(monkeypatch):
