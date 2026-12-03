@@ -771,17 +771,25 @@ def _ingest_event(body: OperationalEventIn, db: Session, user):
         raise HTTPException(422, f"event_type must be one of: {', '.join(sorted(allowed))}")
     if not db.get(Store, body.store_id):
         raise HTTPException(404, "store not found")
-    existing = db.query(OperationalEvent).filter(
-        OperationalEvent.source == body.source,
-        OperationalEvent.source_event_id == body.source_event_id).one_or_none()
-    if existing:
-        return {"id": existing.id, "duplicate": True, "risk_review_id": None}
     event_data = body.model_dump()
     event_data["actor_ref"] = _pseudonym(body.actor_ref, body.source)
     event_data["payload"] = _safe_payload(body.payload)
     event = OperationalEvent(**event_data)
     db.add(event)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        # A concurrent delivery can commit the same source event first. Reset
+        # this request's transaction before reading the row that won the insert.
+        db.rollback()
+        existing = db.query(OperationalEvent).filter(
+            OperationalEvent.source == body.source,
+            OperationalEvent.source_event_id == body.source_event_id,
+        ).one_or_none()
+        if existing is None:
+            raise
+        return {"id": existing.id, "duplicate": True, "risk_review_id": None}
+
     review = correlate_event(db, event)
     db.flush()
     _audit(db, user, "operational_event.ingested", "operational_event", event.id,

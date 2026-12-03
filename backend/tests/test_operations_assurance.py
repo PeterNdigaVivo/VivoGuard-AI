@@ -7,15 +7,19 @@ from types import SimpleNamespace
 from fastapi import HTTPException
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.operations import (
-    MissedEventIn, _verify_odoo_signature, report_missed_event,
+    MissedEventIn, OperationalEventIn, _ingest_event, _verify_odoo_signature, report_missed_event,
 )
 from app.config import settings
 from app.database import Base
 from app.integrations.odoo_pos import normalise_odoo_event
-from app.models import AssuranceCase, Camera, CriticalZoneRequirement, RecordingClip, Store, Zone
+from app.models import (
+    AssuranceCase, Camera, CriticalZoneRequirement, GovernanceAuditLog,
+    OperationalEvent, RecordingClip, RiskReview, Store, Zone,
+)
 from app.operations.assurance import (
     assess_coverage, create_alert_quality_cases, create_lone_worker_cases, risk_band,
     score_operational_event, store_is_open,
@@ -66,6 +70,60 @@ def test_odoo_webhook_signature_and_replay_window():
             raw, timestamp, signature, secret=secret, max_age_seconds=300,
             now=datetime.fromtimestamp(int(timestamp) + 301, tz=timezone.utc),
         )
+
+
+def test_odoo_duplicate_insert_preserves_one_review_and_audit_record():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    user = SimpleNamespace(id=None, email="service:odoo-webhook")
+
+    with Session(engine) as db:
+        store = Store(name="Synthetic intake store", country="Kenya")
+        db.add(store)
+        db.commit()
+        body = OperationalEventIn(
+            source="odoo", source_event_id="synthetic-refund-1", store_id=store.id,
+            event_type="refund", occurred_at=datetime(2026, 8, 21, 10, tzinfo=timezone.utc),
+            amount=100, currency="KES",
+        )
+        first = _ingest_event(body, db, user)
+
+    with Session(engine) as db:
+        retry = _ingest_event(body.model_copy(update={"amount": 200}), db, user)
+
+        assert first["duplicate"] is False
+        assert retry == {"id": first["id"], "duplicate": True, "risk_review_id": None}
+        assert db.query(OperationalEvent).one().amount == 100
+        assert db.query(RiskReview).one().id == first["risk_review_id"]
+        audit = db.query(GovernanceAuditLog).one()
+        assert audit.action == "operational_event.ingested"
+        assert audit.entity_id == str(first["id"])
+
+
+def test_odoo_intake_still_raises_unrelated_integrity_errors():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        store = Store(name="Synthetic intake store", country="Kenya")
+        db.add(store)
+        db.commit()
+        body = OperationalEventIn(
+            source="odoo", source_event_id="synthetic-refund-1", store_id=store.id,
+            event_type="refund", occurred_at=datetime(2026, 8, 21, 10, tzinfo=timezone.utc),
+        )
+
+        # An insert failure that does not have a matching key must propagate.
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE TRIGGER reject_event BEFORE INSERT ON operational_events "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic insert failure'); END"
+            )
+        with pytest.raises(IntegrityError, match="synthetic insert failure"):
+            _ingest_event(body, db, SimpleNamespace(id=None, email="service:odoo-webhook"))
+
+        assert db.query(OperationalEvent).count() == 0
+        assert db.query(RiskReview).count() == 0
+        assert db.query(GovernanceAuditLog).count() == 0
 
 
 def test_assurance_agents_resolve_cases_when_conditions_clear():
