@@ -33,6 +33,11 @@ def _number(value: Any) -> float | None:
     return number
 
 
+def _sample_age(sample: dict | None, *, now: float) -> float | None:
+    timestamp = _number((sample or {}).get("last_run_ts"))
+    return now - timestamp if timestamp is not None and 0 < timestamp <= now else None
+
+
 def _id_set(value: Any) -> set[int]:
     if not isinstance(value, list):
         return set()
@@ -64,25 +69,21 @@ def evaluate_capacity_acceptance(
             "required": required,
         })
 
-    authoritative_ts = _number((authoritative or {}).get("last_run_ts"))
-    authoritative_age = (
-        max(0.0, now - authoritative_ts) if authoritative_ts is not None else None
-    )
+    authoritative_age = _sample_age(authoritative, now=now)
     add(
         "authoritative_health_fresh",
         authoritative_age is not None
         and authoritative_age <= thresholds.max_health_age_seconds,
         round(authoritative_age, 2) if authoritative_age is not None else None,
-        f"age <= {thresholds.max_health_age_seconds:g}s",
+        f"age between 0s and {thresholds.max_health_age_seconds:g}s",
     )
 
-    shadow_ts = _number((shadow or {}).get("last_run_ts"))
-    shadow_age = max(0.0, now - shadow_ts) if shadow_ts is not None else None
+    shadow_age = _sample_age(shadow, now=now)
     add(
         "shadow_health_fresh",
         shadow_age is not None and shadow_age <= thresholds.max_health_age_seconds,
         round(shadow_age, 2) if shadow_age is not None else None,
-        f"age <= {thresholds.max_health_age_seconds:g}s",
+        f"age between 0s and {thresholds.max_health_age_seconds:g}s",
     )
     add(
         "shadow_is_non_authoritative",

@@ -128,6 +128,31 @@ def test_capacity_is_pending_without_shadow_telemetry():
     assert result["capacity_gate_passed"] is False
 
 
+@pytest.mark.parametrize("source", ["authoritative", "shadow"])
+@pytest.mark.parametrize(
+    ("age", "passes"),
+    [(-0.01, False), (0, True), (120, True), (120.01, False)],
+    ids=["future", "current", "age-limit", "expired"],
+)
+def test_capacity_requires_heartbeat_within_freshness_window(source, age, passes):
+    telemetry = {"authoritative": _authoritative(), "shadow": _shadow()}
+    telemetry[source]["last_run_ts"] = NOW - age
+
+    result = evaluate_capacity_acceptance(
+        **telemetry,
+        now=NOW,
+        baseline={"cameras_reporting": 58, "frames": 10000},
+        thresholds=THRESHOLDS,
+    )
+
+    checks = {check["name"]: check for check in result["checks"]}
+    assert checks[f"{source}_health_fresh"]["passed"] is passes
+    assert checks[f"{source}_health_fresh"]["actual"] == (
+        round(age, 2) if age >= 0 else None
+    )
+    assert result["capacity_gate_passed"] is passes
+
+
 @pytest.mark.parametrize(
     ("source", "field", "value", "check_name"),
     [
