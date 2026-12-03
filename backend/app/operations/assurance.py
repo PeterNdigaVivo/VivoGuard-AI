@@ -203,10 +203,9 @@ def assess_coverage(db: Session, now: datetime | None = None, *, persist: bool =
                  now - ensure_aware(c.last_seen_at) <= timedelta(seconds=req.max_frame_age_seconds)]
         clip_ok = not req.requires_incident_clip
         if req.requires_incident_clip and fresh:
-            # Use the same source selection as incident extraction and require
-            # actual media rather than recording metadata or startup headers.
+            # Operational readiness also requires the recording to be growing.
             clip_ok = _first_covering_recording(
-                db, [camera.id for camera in fresh], now, require_media=True,
+                db, [camera.id for camera in fresh], now, require_recent_write=True,
             ) is not None
         issues = []
         if len(fresh) < req.required_camera_count:

@@ -24,6 +24,10 @@ from app.tasks.recorder import (
 )
 
 
+_MP4_HEADER = b"\x00\x00\x00\x08moov"
+_MP4_MEDIA = b"\x00\x00\x00\x09mdat\x01"
+
+
 def _session():
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
@@ -62,7 +66,8 @@ def test_source_coverage_requires_nonempty_media(tmp_path, status):
 
 @pytest.mark.parametrize(
     "unusable",
-    ["ended", "missing_path", "empty_path", "deleted", "missing_file", "empty_file", "wrong_camera"],
+    ["ended", "missing_path", "empty_path", "deleted", "missing_file", "empty_file",
+     "wrong_camera", "headers_only", "truncated_media"],
 )
 def test_entrance_selection_reaches_valid_source_after_unusable_rows(tmp_path, monkeypatch, unusable):
     monkeypatch.setattr(recorder.settings, "recordings_dir", str(tmp_path))
@@ -90,9 +95,13 @@ def test_entrance_selection_reaches_valid_source_after_unusable_rows(tmp_path, m
     valid_path = source_dir / f"{entrance.id}.mp4"
     source_camera_id = anchor.id if unusable == "wrong_camera" else entrance.id
     unusable_path = source_dir / f"{source_camera_id}_unusable.mp4"
-    valid_path.write_bytes(b"valid")
+    valid_path.write_bytes(_MP4_HEADER + _MP4_MEDIA)
     if unusable != "missing_file":
-        unusable_path.write_bytes(b"" if unusable == "empty_file" else b"unusable")
+        unusable_path.write_bytes({
+            "empty_file": b"",
+            "headers_only": _MP4_HEADER,
+            "truncated_media": _MP4_HEADER + _MP4_MEDIA[:-1],
+        }.get(unusable, _MP4_HEADER + _MP4_MEDIA))
     valid = RecordingClip(
         camera_id=entrance.id, store_id=store.id, window_id=window_id,
         file_path=str(valid_path), started_at=event_ts - timedelta(hours=1),
@@ -171,6 +180,7 @@ def test_cross_camera_evidence_requires_same_store_entrance(tmp_path):
 
 @pytest.mark.parametrize("unusable_source", [
     "missing_path", "empty_path", "known_empty", "legacy_empty", "missing_file", "wrong_store",
+    "headers_only", "truncated_media",
 ])
 def test_pending_clip_batch_excludes_completed_work_and_unusable_sources(
     tmp_path, monkeypatch, unusable_source,
@@ -187,7 +197,7 @@ def test_pending_clip_batch_excludes_completed_work_and_unusable_sources(
     source_dir = tmp_path / "clips" / window_id / "0"
     source_dir.mkdir(parents=True)
     source = source_dir / f"{camera.id}.mp4"
-    source.write_bytes(b"recording")
+    source.write_bytes(_MP4_HEADER + _MP4_MEDIA)
     recording = RecordingClip(
         camera_id=camera.id, window_id=window_id, file_path=str(source),
         started_at=now - timedelta(hours=1),
@@ -197,7 +207,12 @@ def test_pending_clip_batch_excludes_completed_work_and_unusable_sources(
     empty_file.touch()
     wrong_store = source_dir.parent / "2" / f"{camera.id}.mp4"
     wrong_store.parent.mkdir()
-    wrong_store.write_bytes(b"unrelated recording")
+    wrong_store.write_bytes(_MP4_HEADER + _MP4_MEDIA)
+    incomplete = source_dir / f"{camera.id}_incomplete.mp4"
+    incomplete.write_bytes({
+        "headers_only": _MP4_HEADER,
+        "truncated_media": _MP4_HEADER + _MP4_MEDIA[:-1],
+    }.get(unusable_source, b""))
     unusable_path = {
         "missing_path": None,
         "empty_path": "",
@@ -205,9 +220,13 @@ def test_pending_clip_batch_excludes_completed_work_and_unusable_sources(
         "legacy_empty": str(empty_file),
         "missing_file": str(source_dir / f"{camera.id}_missing.mp4"),
         "wrong_store": str(wrong_store),
+        "headers_only": str(incomplete),
+        "truncated_media": str(incomplete),
     }[unusable_source]
     # Legacy candidate rows span more than one database fetch batch.
-    failures = 105 if unusable_source in {"legacy_empty", "missing_file", "wrong_store"} else 1
+    failures = 105 if unusable_source in {
+        "legacy_empty", "missing_file", "wrong_store", "headers_only", "truncated_media",
+    } else 1
     db.add(recording)
     db.add_all(
         RecordingClip(
@@ -276,7 +295,7 @@ def test_pending_clip_batch_prioritizes_distinct_alerts_before_fallbacks(tmp_pat
             camera_recordings = []
             for attempt in range(recording_count):
                 path = source_dir / f"{camera.id}_{attempt}.mp4"
-                path.write_bytes(b"synthetic recording")
+                path.write_bytes(_MP4_HEADER + _MP4_MEDIA)
                 recording = RecordingClip(
                     camera_id=camera.id, window_id=window, file_path=str(path),
                     started_at=event_at - timedelta(minutes=attempt + 1),
@@ -352,7 +371,7 @@ def test_clip_recovery_respects_terminal_clip_retention(monkeypatch, tmp_path):
         db.add(camera)
         db.flush()
         source = _extraction_source(tmp_path, f"{camera.id}.mp4")
-        source.write_bytes(b"synthetic source")
+        source.write_bytes(_MP4_HEADER + _MP4_MEDIA)
         db.add(RecordingClip(
             camera_id=camera.id, window_id="20260825_0900", file_path=str(source),
             started_at=now - timedelta(hours=4), ended_at=now, status="completed",
@@ -441,7 +460,7 @@ def test_open_clip_falls_back_to_event_recording_after_entrance_failure(
         for source_id, camera_id in [(2, 2), (1, 1), (3, 1)]
     ]
     for source in (entrance, own, unused):
-        Path(source.file_path).write_bytes(b"synthetic source")
+        Path(source.file_path).write_bytes(_MP4_HEADER + _MP4_MEDIA)
     db = Mock()
     candidates = MagicMock()
     candidates.__iter__.return_value = [own, unused]
@@ -524,7 +543,7 @@ def test_extraction_refuses_a_source_outside_its_recording_layout(
         "non_mp4": ("clips", "20260825_0900", "0", "2.mkv"),
     }[source_layout])
     source.parent.mkdir(parents=True)
-    source.write_bytes(b"unrelated source fixture")
+    source.write_bytes(_MP4_HEADER + _MP4_MEDIA)
     clip = RecordingClip(
         id=3, camera_id=2, window_id="20260825_0900", file_path=str(source),
         started_at=now - timedelta(minutes=1),
@@ -561,7 +580,7 @@ def test_extraction_publishes_only_usable_hashed_video(monkeypatch, tmp_path, sc
     filename = {"complete": "2_" + "a" * 32 + ".mp4",
                 "active_ready": "2_" + "1" * 19 + ".mp4"}.get(scenario, "2.mp4")
     source = _extraction_source(tmp_path, filename)
-    source.write_bytes(b"recorded source fixture")
+    source.write_bytes(_MP4_HEADER + _MP4_MEDIA)
     clip = RecordingClip(
         id=3, camera_id=2, window_id="20260825_0900", file_path=str(source),
         started_at=event_ts - timedelta(minutes=10),
@@ -611,7 +630,7 @@ def test_extraction_publishes_only_usable_hashed_video(monkeypatch, tmp_path, sc
     should_publish = scenario in {"complete", "active_ready"}
     assert recorder._extract_one(db, alert, event, clip, event_ts) is should_publish
     assert set(tmp_path.iterdir()) == {published, tmp_path / "clips"}
-    assert source.read_bytes() == b"recorded source fixture"
+    assert source.read_bytes() == _MP4_HEADER + _MP4_MEDIA
     if should_publish:
         assert published.read_bytes() == encoded
         assert event.extra["alert_clip_sha256"] == sha256(encoded).hexdigest()
@@ -630,7 +649,7 @@ def test_recent_event_waits_for_post_event_window(monkeypatch, tmp_path, detecti
     monkeypatch.setattr(recorder, "datetime", SimpleNamespace(now=lambda _tz: now))
     event = SimpleNamespace(camera_id=2, detection_type=detection_type, extra={})
     source = _extraction_source(tmp_path)
-    source.write_bytes(b"recording in progress")
+    source.write_bytes(_MP4_HEADER + _MP4_MEDIA)
     clip = RecordingClip(
         id=3, camera_id=2, window_id="20260825_0900", file_path=str(source),
         started_at=event_ts - timedelta(minutes=1), status="recording",

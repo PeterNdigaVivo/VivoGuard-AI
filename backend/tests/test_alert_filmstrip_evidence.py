@@ -189,7 +189,7 @@ def test_pre_event_extractor_only_accepts_successful_ffmpeg_output(
         wrong_camera_source = directory / f"{camera_id + 1}.mp4"
         expired_source = directory / f"{camera_id}_expired.mp4"
         for path in (source, wrong_camera_source, expired_source):
-            path.write_bytes(b"synthetic recording")
+            path.write_bytes(b"\x00\x00\x00\x09mdat\x01")
         for path, started, ended in (
             (source, when - timedelta(seconds=15), when + timedelta(seconds=1)),
             (wrong_camera_source, when - timedelta(seconds=10), None),

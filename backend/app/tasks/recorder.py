@@ -390,7 +390,7 @@ def _source_recording_at(event_timestamp):
 
 
 def _first_covering_recording(
-    db, camera_ids: Collection[int], event_ts: datetime, *, require_media: bool = False,
+    db, camera_ids: Collection[int], event_ts: datetime, *, require_recent_write: bool = False,
 ):
     """Fetch sources in batches so unusable files cannot mask a later match."""
     from app.models import RecordingClip
@@ -403,14 +403,10 @@ def _first_covering_recording(
     )
     with closing(db.scalars(candidates)) as rows:
         for clip in rows:
-            source = _covering_recording_source(clip, event_ts)
-            if source is None:
-                continue
-            if require_media and not _recording_output_has_data(
-                str(source), now=_as_utc(event_ts).timestamp(),
-            ):
-                continue
-            return clip
+            if _covering_recording_source(
+                clip, event_ts, require_recent_write=require_recent_write,
+            ) is not None:
+                return clip
     return None
 
 
@@ -469,10 +465,20 @@ def _recording_covers_event(clip, event_ts: datetime) -> bool:
     return info.st_mtime >= event_utc.timestamp() - 120
 
 
-def _covering_recording_source(clip, event_ts: datetime) -> Path | None:
-    if _recording_covers_event(clip, event_ts):
-        return resolve_recording_source(clip, recordings_dir=settings.recordings_dir)
-    return None
+def _covering_recording_source(
+    clip, event_ts: datetime, *, require_recent_write: bool = False,
+) -> Path | None:
+    """Find media in the recording bound to this camera and event."""
+    if not _recording_covers_event(clip, event_ts):
+        return None
+    source = resolve_recording_source(clip, recordings_dir=settings.recordings_dir)
+    if source is None:
+        return None
+    if not _recording_output_has_data(
+        str(source), now=_as_utc(event_ts).timestamp(), require_recent_write=require_recent_write,
+    ):
+        return None
+    return source
 
 
 def _clip_source_matches_event(db, ev, clip) -> bool:
@@ -643,8 +649,10 @@ def _has_complete_mp4_media_box(output: Path, file_size: int) -> bool:
     return False
 
 
-def _recording_output_has_data(path: str, *, now: float | None = None) -> bool:
-    """Return whether the current recorder is writing fresh evidence."""
+def _recording_output_has_data(
+    path: str, *, now: float | None = None, require_recent_write: bool = True,
+) -> bool:
+    """Check for complete media and, by default, a recent file write."""
     if not path:
         return False
     try:
@@ -654,7 +662,10 @@ def _recording_output_has_data(path: str, *, now: float | None = None) -> bool:
         return (
             S_ISREG(stat.st_mode)
             and stat.st_size > 0
-            and observed_at - stat.st_mtime <= _RECORDING_OUTPUT_MAX_STALE_SECONDS
+            and (
+                not require_recent_write
+                or observed_at - stat.st_mtime <= _RECORDING_OUTPUT_MAX_STALE_SECONDS
+            )
             and _has_complete_mp4_media_box(output, stat.st_size)
         )
     except (OSError, ValueError):
