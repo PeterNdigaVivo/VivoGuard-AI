@@ -800,7 +800,7 @@ def test_repair_closes_only_dead_attempt_even_without_a_fresh_frame(
     last_write = started + timedelta(minutes=2)
     dead_path = tmp_path / "dead.mp4"
     if has_media:
-        dead_path.write_bytes(b"partial recording")
+        dead_path.write_bytes(_mp4_box(b"mdat", b"partial recording"))
         os.utime(dead_path, (last_write.timestamp(), last_write.timestamp()))
     current_path = tmp_path / "different-attempt.mp4"
     with _session() as db:
@@ -1154,7 +1154,7 @@ def test_dead_recorder_row_ends_at_last_provable_file_write(tmp_path) -> None:
     started = now - timedelta(minutes=10)
     last_write = now - timedelta(minutes=4)
     source = tmp_path / "stopped.mp4"
-    source.write_bytes(b"partial recording")
+    source.write_bytes(_mp4_box(b"mdat", b"partial recording"))
     os.utime(source, (last_write.timestamp(), last_write.timestamp()))
     clip = RecordingClip(
         camera_id=7, window_id="current", file_path=str(source),
@@ -1182,6 +1182,7 @@ def _as_utc_for_test(value: datetime) -> datetime:
     [
         ("media", -20, -20), ("media", 1, 0), ("empty", -20, -60),
         ("directory", -20, -60), ("missing", -20, -60),
+        ("headers_only", -20, -60), ("truncated_media", -20, -60),
     ],
 )
 def test_close_window_bounds_each_source_to_its_last_write(
@@ -1193,10 +1194,18 @@ def test_close_window_bounds_each_source_to_its_last_write(
     started = ended - timedelta(minutes=60)
     source = tmp_path / "clips" / "20260824_1400" / "1" / "7.mp4"
     source.parent.mkdir(parents=True)
+    headers = _mp4_box(b"ftyp") + _mp4_box(b"moov")
+    media = _mp4_box(b"mdat", b"recoverable incident source")
+    payload = {
+        "media": headers + media,
+        "headers_only": headers,
+        "truncated_media": headers + media[:-1],
+        "empty": b"",
+    }
     if storage == "directory":
         source.mkdir()
-    elif storage != "missing":
-        source.write_bytes(b"recoverable incident source" if storage == "media" else b"")
+    elif storage in payload:
+        source.write_bytes(payload[storage])
         last_write = (ended + timedelta(minutes=write_offset)).timestamp()
         os.utime(source, (last_write, last_write))
     clip = RecordingClip(
@@ -1214,12 +1223,22 @@ def test_close_window_bounds_each_source_to_its_last_write(
     assert source.exists() == (storage != "missing")
     assert _as_utc_for_test(clip.ended_at) == ended + timedelta(minutes=end_offset)
     expected_size = {
-        "media": len(b"recoverable incident source") / 1024**2,
+        "media": len(payload["media"]) / 1024**2,
         "empty": 0.0,
+        "headers_only": 0.0,
+        "truncated_media": 0.0,
         "directory": 0.0,
         "missing": None,
     }
     assert clip.file_size_mb == expected_size[storage]
+    if storage in payload:
+        assert source.read_bytes() == payload[storage]
+
+    if storage in {"headers_only", "truncated_media"}:
+        event = DetectionEvent(
+            camera_id=7, timestamp=started + timedelta(minutes=1), detection_type="intrusion",
+        )
+        assert clip_eligibility(db, event) == (False, "no_recording_coverage")
 
 
 def test_prune_source_window_only_after_retention(tmp_path, monkeypatch) -> None:

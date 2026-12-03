@@ -857,8 +857,13 @@ def _recording_metadata_from_file(clip, *, closed_at: datetime) -> tuple[datetim
     if not clip.file_path:
         return started, None
     try:
-        info = Path(clip.file_path).stat()
+        source = Path(clip.file_path)
+        info = source.stat()
         if not S_ISREG(info.st_mode) or info.st_size == 0:
+            return started, 0.0
+        # Startup headers can be written before any footage is captured.
+        # Keep the file while marking the attempt as empty for recovery.
+        if not _has_complete_mp4_media_box(source, info.st_size):
             return started, 0.0
         last_write = datetime.fromtimestamp(info.st_mtime, tz=timezone.utc)
         return max(started, min(closed_at, last_write)), info.st_size / 1024**2
