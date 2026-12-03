@@ -146,8 +146,7 @@ class FrameBuffer:
 
     def health_many(self, camera_ids: list[int]) -> dict[int, dict]:
         """Batched health() — one MGET instead of N round-trips. Cameras
-        with no health row (or an unparseable one) are simply absent from
-        the returned map."""
+        without a valid JSON object are absent from the returned map."""
         if not camera_ids:
             return {}
         raws = self.r.mget([f"vg:health:{cid}" for cid in camera_ids])
@@ -156,9 +155,11 @@ class FrameBuffer:
             if not raw:
                 continue
             try:
-                out[cid] = json.loads(raw)
+                health = json.loads(raw)
             except (ValueError, TypeError):
                 continue
+            if isinstance(health, dict):
+                out[cid] = health
         return out
 
     def subscribe(self, camera_id: int):

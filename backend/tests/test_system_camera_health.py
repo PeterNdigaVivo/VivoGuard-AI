@@ -274,6 +274,34 @@ def test_system_health_redacts_diagnostics_from_either_source(monkeypatch, sourc
     )
 
 
+def test_system_health_keeps_valid_camera_when_another_has_a_non_object_heartbeat(monkeypatch):
+    from app.stream.frame_buffer import FrameBuffer
+
+    redis_client = Mock()
+    redis_client.mget.return_value = [b'{"last_frame_at": 998, "fps": 2}', b'["unknown"]']
+    redis_client.get.return_value = None
+    monkeypatch.setattr("app.api.system.FrameBuffer", lambda: FrameBuffer(redis_client))
+    monkeypatch.setattr("app.api.system.time", SimpleNamespace(time=lambda: 1000))
+    monkeypatch.setattr("app.api.system.shutil.disk_usage", lambda _path: SimpleNamespace(
+        total=100, used=10, free=90,
+    ))
+    monkeypatch.setitem(sys.modules, "torch", None)
+    db = Mock()
+    db.query.return_value.filter.return_value.all.return_value = [
+        SimpleNamespace(
+            id=camera_id, name="Camera", status="online", network_type="lan", last_error=None,
+        )
+        for camera_id in (1, 2)
+    ]
+    db.query.return_value.filter.return_value.scalar.return_value = 0
+
+    result = system_health(db=db, _u=None)
+
+    assert [(row["camera_id"], row["status"]) for row in result["cameras"]] == [
+        (1, "online"), (2, "offline"),
+    ]
+
+
 @pytest.mark.parametrize("timestamp", ["NaN", 10**20, True])
 def test_proof_of_life_rejects_heartbeat_without_current_timestamp(monkeypatch, timestamp):
     frame_buffer = Mock()

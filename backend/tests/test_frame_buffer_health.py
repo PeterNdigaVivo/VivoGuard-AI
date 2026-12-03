@@ -83,6 +83,20 @@ def test_inference_timestamp_rejects_invalid_health_and_recovers(monkeypatch, in
     assert buffer.last_frame_timestamp(7) == 98.5
 
 
+def test_health_many_skips_non_object_rows_and_keeps_camera_ids_aligned():
+    redis_client = Mock()
+    redis_client.mget.return_value = [
+        b'{"last_frame_at": 98.5}', b'[1]', b'true', b'"unknown"', b'42',
+        b'null', b'{bad', b'\xff', None, b'{}', b'{"fps": 2}',
+    ]
+    camera_ids = list(range(21, 32))
+
+    assert frame_buffer.FrameBuffer(redis_client).health_many(camera_ids) == {
+        21: {"last_frame_at": 98.5}, 30: {}, 31: {"fps": 2},
+    }
+    redis_client.mget.assert_called_once_with([f"vg:health:{cid}" for cid in camera_ids])
+
+
 @pytest.fixture
 def isolated_redis():
     socket = os.environ.get("VG_FRAME_BUFFER_TEST_SOCKET")
