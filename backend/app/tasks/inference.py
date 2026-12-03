@@ -600,6 +600,23 @@ def _inference_queue_depth(r: redis.Redis, queue: str) -> int:
     )
 
 
+def read_inference_reservations(
+    r: redis.Redis, camera_ids: list[int],
+) -> list[tuple[bool, str | bytes | None]]:
+    """Read reservation presence and matching claims in camera order."""
+    if not camera_ids:
+        return []
+    ownership = r.mget(
+        [LOCK_KEY_FMT.format(camera_id=cid) for cid in camera_ids]
+        + [HB_KEY_FMT.format(camera_id=cid) for cid in camera_ids]
+    )
+    count = len(camera_ids)
+    return [
+        (bool(owner), claim if owner and owner == claim else None)
+        for owner, claim in zip(ownership[:count], ownership[count:], strict=True)
+    ]
+
+
 def _reservation_health(r: redis.Redis, camera_ids: list[int]) -> dict:
     """Report active versus queued camera reservations without side effects."""
     queues = _inference_queue_names()
@@ -622,15 +639,9 @@ def _reservation_health(r: redis.Redis, camera_ids: list[int]) -> dict:
             "estimated_full_rotation_seconds": 0,
         }
     try:
-        pipe = r.pipeline(transaction=False)
-        for camera_id in camera_ids:
-            pipe.exists(LOCK_KEY_FMT.format(camera_id=camera_id))
-        for camera_id in camera_ids:
-            pipe.exists(HB_KEY_FMT.format(camera_id=camera_id))
-        flags = pipe.execute()
-        split = len(camera_ids)
-        reserved = sum(bool(value) for value in flags[:split])
-        active = sum(bool(value) for value in flags[split:])
+        reservations = read_inference_reservations(r, camera_ids)
+        reserved = sum(has_reservation for has_reservation, _ in reservations)
+        active = sum(claim is not None for _, claim in reservations)
         # Kombu's Redis priority emulation stores priority 0 in the base list
         # and priorities 1..9 in suffixed lists. Counting only the base queue
         # hides ordinary pending tasks as soon as the fast lane is enabled.
@@ -644,11 +655,11 @@ def _reservation_health(r: redis.Redis, camera_ids: list[int]) -> dict:
             }
             for queue in queues
         }
-        for index, camera_id in enumerate(camera_ids):
+        for camera_id, (has_reservation, claim) in zip(camera_ids, reservations, strict=True):
             queue = _inference_queue(camera_id)
             shard_health[queue]["cameras"] += 1
-            shard_health[queue]["reserved"] += int(bool(flags[index]))
-            shard_health[queue]["active"] += int(bool(flags[split + index]))
+            shard_health[queue]["reserved"] += int(has_reservation)
+            shard_health[queue]["active"] += int(claim is not None)
         return {
             "cameras_reserved": reserved,
             "cameras_actively_inferencing": active,

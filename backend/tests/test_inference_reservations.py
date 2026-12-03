@@ -111,21 +111,14 @@ class FakeFreshnessRedis:
 
 
 class FakeReservationRedis:
-    def __init__(self, present: set[str], queue_depth: int):
-        self.present = present
+    def __init__(self, values: dict[str, str], queue_depth: int):
+        self.values = values
         self.keys = []
         self.queue_depth = queue_depth
 
-    def pipeline(self, *, transaction: bool):
-        assert transaction is False
-        return self
-
-    def exists(self, key: str):
-        self.keys.append(key)
-        return self
-
-    def execute(self):
-        return [key in self.present for key in self.keys]
+    def mget(self, keys):
+        self.keys.extend(keys)
+        return [self.values.get(key) for key in keys]
 
     def llen(self, queue: str):
         return self.queue_depth if queue == "inference" else 0
@@ -365,11 +358,15 @@ def test_freshness_check_returns_unknown_when_redis_check_fails():
 
 def test_reservation_health_distinguishes_active_from_waiting_tasks():
     r = FakeReservationRedis({
-        "vg:inference-lock:1", "vg:inference-lock:2",
-        "vg:inference-lock:3", "vg:inference-hb:1",
+        "vg:inference-lock:1": "task-one",
+        "vg:inference-hb:1": "task-one",
+        "vg:inference-lock:2": "pending-task",
+        "vg:inference-lock:3": "replacement-task",
+        "vg:inference-hb:3": "stale-task",
+        "vg:inference-hb:4": "orphaned-task",
     }, queue_depth=2)
 
-    assert inference._reservation_health(r, [1, 2, 3]) == {
+    assert inference._reservation_health(r, [1, 2, 3, 4]) == {
         "cameras_reserved": 3,
         "cameras_actively_inferencing": 1,
         "cameras_waiting_for_worker": 2,
@@ -377,14 +374,18 @@ def test_reservation_health_distinguishes_active_from_waiting_tasks():
         "inference_queue_depth_by_shard": {"inference": 2},
         "inference_shards": {
             "inference": {
-                "cameras": 3,
+                "cameras": 4,
                 "reserved": 3,
                 "active": 1,
                 "queue_depth": 2,
             },
         },
-        "estimated_full_rotation_seconds": 3 * inference.RUN_SECONDS,
+        "estimated_full_rotation_seconds": 4 * inference.RUN_SECONDS,
     }
+    assert r.keys == [
+        *(f"vg:inference-lock:{camera_id}" for camera_id in range(1, 5)),
+        *(f"vg:inference-hb:{camera_id}" for camera_id in range(1, 5)),
+    ]
 
 
 def test_latency_critical_camera_gets_short_priority_slice():

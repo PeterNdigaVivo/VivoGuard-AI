@@ -239,6 +239,7 @@ def test_stream_health_redacts_stored_diagnostic(monkeypatch):
     private_error = "Connection failed for rtsp://demo-user:demo-password@camera.example/stream"
     redis = Mock()
     redis.get.side_effect = {"vg:health:1": json.dumps({"error": private_error})}.get
+    redis.mget.return_value = [None, None]
     monkeypatch.setattr("redis.from_url", lambda _url: redis)
     db = Mock()
     db.get.return_value = SimpleNamespace(id=1, name="Camera", ai_enabled=True)
@@ -363,6 +364,33 @@ def test_invalid_frame_timestamp_cannot_mark_camera_online(frame_time):
     ) == ("offline", None)
 
 
+@pytest.mark.parametrize(("owner", "claim", "running", "legacy_timestamp"), [
+    (b"active-task", b"active-task", True, None),
+    (b"new-task", b"old-task", False, None),
+    (None, b"orphaned-task", False, None),
+    (b"pending-task", None, False, None),
+    (b"999", b"999", True, 999.0),
+])
+def test_camera_stream_health_reports_only_the_current_inference_claim(
+    monkeypatch, owner, claim, running, legacy_timestamp,
+):
+    redis = Mock()
+    redis.get.return_value = b'{"last_frame_at":998,"fps":2}'
+    redis.mget.return_value = [owner, claim]
+    monkeypatch.setattr("redis.from_url", lambda _: redis)
+    monkeypatch.setattr("app.api.system.time.time", lambda: 1000.0)
+    db = Mock()
+    db.get.return_value = SimpleNamespace(id=1, name="Synthetic Camera", ai_enabled=True)
+
+    result = stream_health(1, db=db, _u=None)
+
+    assert result["is_streaming"] is True
+    assert result["inference_running"] is running
+    assert result["inference_last_heartbeat"] == legacy_timestamp
+    assert "active-task" not in json.dumps(result)
+    redis.mget.assert_called_once_with(["vg:inference-lock:1", "vg:inference-hb:1"])
+
+
 @pytest.mark.parametrize("raw", [
     b'{"last_frame_at":1001,"last_health_at":"NaN","fps":"Infinity"}',
     b'{"last_frame_at":"unreadable","last_health_at":true,"fps":"unknown"}',
@@ -370,7 +398,8 @@ def test_invalid_frame_timestamp_cannot_mark_camera_online(frame_time):
 ])
 def test_camera_stream_health_rejects_invalid_telemetry(monkeypatch, raw):
     redis = Mock()
-    redis.get.side_effect = [raw, b"Infinity"]
+    redis.get.return_value = raw
+    redis.mget.return_value = [None, b"Infinity"]
     monkeypatch.setattr("redis.from_url", lambda _: redis)
     monkeypatch.setattr("app.api.system.time.time", lambda: 1000.0)
     db = Mock()

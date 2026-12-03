@@ -227,7 +227,7 @@ def collect_system_health(db: Session) -> dict:
     a full traceback in the api logs."""
     from app.models import AIModel, Alert, Camera, DetectionEvent, TrainingJob
     from app.stream.frame_buffer import FrameBuffer, current_frame_timestamp
-    from app.tasks.inference import HB_KEY_FMT, LOCK_KEY_FMT
+    from app.tasks.inference import read_inference_reservations
 
     now_utc = datetime.now(timezone.utc)
     today_start = (now_utc.astimezone(EAT)
@@ -270,16 +270,8 @@ def collect_system_health(db: Session) -> dict:
         ai_active = 0
         if r is not None and ai_ids:
             try:
-                # The heartbeat stores the task owner. Read both keys together
-                # to avoid counting a stale claim or a queued reservation.
-                ownership = r.mget(
-                    [LOCK_KEY_FMT.format(camera_id=cid) for cid in ai_ids]
-                    + [HB_KEY_FMT.format(camera_id=cid) for cid in ai_ids]
-                )
-                count = len(ai_ids)
                 ai_active = sum(
-                    bool(owner) and owner == claim
-                    for owner, claim in zip(ownership[:count], ownership[count:])
+                    claim is not None for _, claim in read_inference_reservations(r, ai_ids)
                 )
             except Exception:
                 pass

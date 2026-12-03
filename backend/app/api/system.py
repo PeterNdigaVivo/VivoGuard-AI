@@ -233,10 +233,12 @@ def stream_health(camera_id: int, db: Session = Depends(get_db),
 
     Combines:
       - vg:health:{id}   (streamer's per-camera fps/error heartbeat)
-      - vg:inference-hb:{id}  (worker's per-camera inference heartbeat)
+      - Inference reservation and worker claim for this camera
       - Camera row metadata
     """
     import redis
+
+    from app.tasks.inference import read_inference_reservations
 
     cam = db.get(Camera, camera_id)
     if not cam:
@@ -244,12 +246,13 @@ def stream_health(camera_id: int, db: Session = Depends(get_db),
 
     r = redis.from_url(settings.redis_url)
     health = _decode_inference_pipeline(r.get(f"vg:health:{camera_id}")) or {}
-    hb_raw = r.get(f"vg:inference-hb:{camera_id}")
+    [(_, claim)] = read_inference_reservations(r, [camera_id])
 
     now = time.time()
     last_frame_at = _current_timestamp(health.get("last_frame_at"), now=now)
     last_health_at = _current_timestamp(health.get("last_health_at"), now=now)
-    inference_hb = _current_timestamp(hb_raw, now=now)
+    # Only legacy numeric claims carry a timestamp. Current task IDs are opaque.
+    inference_hb = _current_timestamp(claim, now=now)
     fps = max(0.0, _finite_metric(health.get("fps")) or 0.0)
     frame_age = now - last_frame_at if last_frame_at is not None else None
     is_streaming = frame_age is not None and frame_age < STREAM_FRESH_SECONDS and fps > 0
@@ -267,7 +270,7 @@ def stream_health(camera_id: int, db: Session = Depends(get_db),
             now - last_health_at if last_health_at is not None else None,
         "error": redact_stream_credentials(health.get("error")) or None,
         "inference_last_heartbeat": inference_hb,
-        "inference_running": inference_hb is not None and now - inference_hb < 60,
+        "inference_running": claim is not None,
     }
 
 
