@@ -224,6 +224,12 @@ class FFmpegWorker(threading.Thread):
         except (OSError, ValueError):
             pass
 
+    def _report_health(self, *, fps: float, error: str | None = None) -> None:
+        try:
+            self.buffer.update_health(self.camera_id, fps=fps, error=error)
+        except RedisError:
+            log.debug("camera %s: RTSP health write unavailable", self.camera_id)
+
     def _hb_thread(self, proc: subprocess.Popen, attempt: _FFmpegAttempt) -> None:
         """Watch this child's frame progress and report RTSP negotiation."""
         while not attempt.finished.wait(5):
@@ -251,14 +257,9 @@ class FFmpegWorker(threading.Thread):
             if last_frame_at:
                 continue
             elapsed = int(now - attempt.started_at)
-            try:
-                self.buffer.update_health(
-                    self.camera_id, fps=0,
-                    error=f"Connecting to RTSP… ({elapsed}s, ffmpeg still negotiating)",
-                )
-            except RedisError:
-                # Health telemetry can fail while the child still needs watching.
-                log.debug("camera %s: could not publish RTSP negotiation status", self.camera_id)
+            self._report_health(
+                fps=0, error=f"Connecting to RTSP… ({elapsed}s, ffmpeg still negotiating)",
+            )
 
     def run(self) -> None:
         last_emit = time.time()
@@ -269,8 +270,7 @@ class FFmpegWorker(threading.Thread):
             # loop. Without this, a hang in Popen / RTSP negotiation
             # left no Redis health key, and the UI tile said
             # 'Streamer not yet attempting' for tens of seconds.
-            self.buffer.update_health(self.camera_id, fps=0,
-                                      error="Starting ffmpeg…")
+            self._report_health(fps=0, error="Starting ffmpeg…")
             cmd = _build_cmd(
                 active_url,
                 fps=self.fps,
@@ -284,9 +284,10 @@ class FFmpegWorker(threading.Thread):
             try:
                 proc = _spawn_ffmpeg(cmd)
                 self._own_proc(proc)
-            except Exception as e:
-                log.exception("camera %s: ffmpeg spawn failed: %s", self.camera_id, e)
-                self.buffer.update_health(self.camera_id, fps=0, error=str(e))
+            except Exception as exc:
+                error = f"FFmpeg failed to start ({type(exc).__name__})"
+                log.warning("camera %s: %s", self.camera_id, error)
+                self._report_health(fps=0, error=error)
                 if self._stop_event.wait(self.backoff.fail()):
                     return
                 continue
@@ -309,16 +310,21 @@ class FFmpegWorker(threading.Thread):
                     if self._stop_event.is_set():
                         break
                     attempt.last_frame_at = time.monotonic()
-                    self.buffer.push_frame(self.camera_id, jpeg)
-                    frames_in_window += 1
                     frames_this_run += 1
+                    self.backoff.succeed()
+                    try:
+                        self.buffer.push_frame(self.camera_id, jpeg)
+                    except RedisError:
+                        # The RTSP source is still healthy. Retry with the next frame.
+                        log.debug("camera %s: RTSP frame write unavailable", self.camera_id)
+                        continue
+                    frames_in_window += 1
                     now = time.time()
                     if now - last_emit >= 5:
                         observed = frames_in_window / (now - last_emit)
-                        self.buffer.update_health(self.camera_id, fps=observed)
+                        self._report_health(fps=observed)
                         frames_in_window = 0
                         last_emit = now
-                    self.backoff.succeed()
             finally:
                 attempt.finished.set()
                 try:
@@ -360,8 +366,7 @@ class FFmpegWorker(threading.Thread):
             err_msg = err_msg[:200] or "stream ended"
             log.warning("camera %s: ffmpeg exited (err=%s) — retry in %.1fs",
                         self.camera_id, err_msg[:120], wait)
-            self.buffer.update_health(self.camera_id, fps=0,
-                                       error=err_msg)
+            self._report_health(fps=0, error=err_msg)
             # During the backoff wait, refresh the health row every 5s
             # with a 'Retrying in Xs (last error: …)' message. Without
             # this, long waits (40s, 80s, 5min) make the Live View tile
@@ -371,9 +376,8 @@ class FFmpegWorker(threading.Thread):
                 remaining = deadline - time.time()
                 if remaining <= 0:
                     break
-                self.buffer.update_health(
-                    self.camera_id, fps=0,
-                    error=f"Retrying in {ceil(remaining)}s (last error: {err_msg[:150]})",
+                self._report_health(
+                    fps=0, error=f"Retrying in {ceil(remaining)}s (last error: {err_msg[:150]})",
                 )
                 if self._stop_event.wait(min(5, remaining)):
                     return

@@ -167,6 +167,44 @@ def test_ffmpeg_can_emit_frames_after_writing_more_than_a_stderr_pipe(monkeypatc
             worker.join(timeout=5)
 
 
+def test_ffmpeg_keeps_decoding_during_redis_write_errors(monkeypatch) -> None:
+    frames = [b"\xff\xd8" + label + b"\xff\xd9" for label in (b"first", b"second", b"third")]
+    proc = Mock()
+    proc.poll.return_value = None
+    proc.stdout.read.side_effect = [b"".join(frames), b""]
+    proc.stderr.read.return_value = b""
+    spawn = Mock(return_value=proc)
+    monkeypatch.setattr("app.stream.ffmpeg_worker._spawn_ffmpeg", spawn)
+    clock = Mock(wraps=time)
+    clock.time.side_effect = [100.0, 106.0, 112.0]
+    monkeypatch.setattr("app.stream.ffmpeg_worker.time", clock)
+
+    buffer = Mock()
+    worker = FFmpegWorker(1, "rtsp://camera.invalid/stream", buffer=buffer)
+
+    def publish(_camera_id, frame):
+        if frame == frames[0]:
+            raise RedisConnectionError("synthetic frame write outage")
+        proc.kill.assert_not_called()
+        if frame == frames[-1]:
+            worker._stop_event.set()
+
+    buffer.push_frame.side_effect = publish
+    buffer.update_health.side_effect = [
+        RedisConnectionError("synthetic startup health outage"),
+        RedisConnectionError("synthetic FPS write outage"),
+        None,
+    ]
+
+    worker.run()
+
+    spawn.assert_called_once()
+    assert [call.args for call in buffer.push_frame.call_args_list] == [(1, frame) for frame in frames]
+    buffer.update_health.assert_called_with(1, fps=1 / 6, error=None)
+    proc.kill.assert_called_once_with()
+    proc.wait.assert_called_once_with(timeout=3)
+
+
 def test_ffmpeg_kills_child_when_stdout_closes_before_exit(monkeypatch) -> None:
     worker = FFmpegWorker(1, "rtsp://camera.invalid/stream", buffer=Mock())
     proc = Mock()
