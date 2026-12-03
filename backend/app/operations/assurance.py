@@ -6,8 +6,11 @@ disciplinary conclusions.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import logging
 from zoneinfo import ZoneInfo
 
+import redis
+from redis.exceptions import RedisError
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
@@ -17,7 +20,10 @@ from app.models import (
     OperationalEvent, RiskReview, Store, Zone,
 )
 from app.risk.scoring import risk_band, score_operational_event
+from app.stream.frame_buffer import FrameBuffer, current_frame_timestamp
 from app.utils.evidence_files import alert_clip_file, alert_snapshot_file
+
+log = logging.getLogger(__name__)
 
 OPEN_STATUSES = ("open", "investigating", "pending_human_review")
 POS_EVENT_TYPES = {"refund", "void", "discount", "no_sale", "high_value_transaction"}
@@ -171,11 +177,37 @@ def _resolve_inactive_cases(db: Session, *, case_type: str,
 def assess_coverage(db: Session, now: datetime | None = None, *, persist: bool = False) -> list[dict]:
     from app.tasks.recorder import _first_covering_recording
 
-    now = ensure_aware(now or utc_now())
-    results: list[dict] = []
-    active_case_keys: set[str] = set()
     requirements = db.query(CriticalZoneRequirement).filter(
         CriticalZoneRequirement.is_active.is_(True)).all()
+    cameras_by_requirement = {}
+    for req in requirements:
+        cameras_q = db.query(Camera).filter(
+            Camera.store_id == req.store_id, Camera.is_deleted.is_(False))
+        if req.zone_id:
+            cameras_q = cameras_q.join(Zone, Zone.camera_id == Camera.id).filter(Zone.id == req.zone_id)
+        cameras_by_requirement[req.id] = cameras_q.all()
+    camera_ids = sorted({
+        camera.id for cameras in cameras_by_requirement.values() for camera in cameras
+    })
+    health = {}
+    if camera_ids:
+        try:
+            with redis.Redis.from_url(
+                settings.redis_url, socket_timeout=3, socket_connect_timeout=3,
+            ) as client:
+                health = FrameBuffer(client).health_many(camera_ids)
+        except RedisError:
+            log.warning("coverage assurance: camera frame telemetry unavailable")
+            health = None
+
+    now = ensure_aware(now or utc_now())
+    observed_at = now.timestamp()
+    frame_times = {
+        camera_id: current_frame_timestamp(row, now=observed_at)
+        for camera_id, row in (health or {}).items()
+    }
+    results: list[dict] = []
+    active_case_keys: set[str] = set()
     configured_store_ids = {r.store_id for r in requirements}
     for store in db.query(Store).filter(Store.is_active.is_(True)).all():
         if store.id in configured_store_ids:
@@ -194,13 +226,13 @@ def assess_coverage(db: Session, now: datetime | None = None, *, persist: bool =
                         store_id=store.id, evidence=item,
                         description="Map entrance, POS/cash, sales floor and stockroom/back-door zones to cameras.")
     for req in requirements:
-        cameras_q = db.query(Camera).filter(
-            Camera.store_id == req.store_id, Camera.is_deleted.is_(False))
-        if req.zone_id:
-            cameras_q = cameras_q.join(Zone, Zone.camera_id == Camera.id).filter(Zone.id == req.zone_id)
-        cameras = cameras_q.all()
-        fresh = [c for c in cameras if c.status == "online" and c.last_seen_at and
-                 now - ensure_aware(c.last_seen_at) <= timedelta(seconds=req.max_frame_age_seconds)]
+        cameras = cameras_by_requirement[req.id]
+        telemetry_available = health is not None or not cameras
+        fresh = [
+            camera for camera in cameras
+            if (frame_at := frame_times.get(camera.id)) is not None
+            and observed_at - frame_at <= req.max_frame_age_seconds
+        ]
         clip_ok = not req.requires_incident_clip
         if req.requires_incident_clip and fresh:
             # Operational readiness also requires the recording to be growing.
@@ -208,11 +240,13 @@ def assess_coverage(db: Session, now: datetime | None = None, *, persist: bool =
                 db, [camera.id for camera in fresh], now, require_recent_write=True,
             ) is not None
         issues = []
-        if len(fresh) < req.required_camera_count:
+        if not telemetry_available:
+            issues.append("camera_frame_telemetry_unavailable")
+        elif len(fresh) < req.required_camera_count:
             issues.append("insufficient_fresh_cameras")
         if req.zone_id and not db.get(Zone, req.zone_id):
             issues.append("zone_missing")
-        if not clip_ok:
+        if not clip_ok and telemetry_available:
             issues.append("incident_clip_unavailable")
         status = "critical" if "insufficient_fresh_cameras" in issues else ("warning" if issues else "pass")
         item = {"requirement_id": req.id, "store_id": req.store_id, "name": req.name,
@@ -220,7 +254,7 @@ def assess_coverage(db: Session, now: datetime | None = None, *, persist: bool =
                 "camera_ids": [c.id for c in cameras], "fresh_camera_ids": [c.id for c in fresh],
                 "clip_retrievable": clip_ok, "assessed_at": now.isoformat()}
         results.append(item)
-        if persist and issues:
+        if persist and issues and telemetry_available:
             key = f"coverage:{req.id}:{','.join(sorted(issues))}"
             active_case_keys.add(key)
             upsert_case(db, dedup_key=key,
@@ -228,7 +262,7 @@ def assess_coverage(db: Session, now: datetime | None = None, *, persist: bool =
                         title=f"Coverage assurance failed: {req.name}", store_id=req.store_id,
                         zone_id=req.zone_id, evidence=item,
                         description="Restore coverage or correct the mapped camera/zone; verify a retrievable clip.")
-    if persist:
+    if persist and health is not None:
         _resolve_inactive_cases(
             db, case_type="coverage_gap", active_keys=active_case_keys,
             resolution="Latest coverage assessment confirms that this exception has cleared.",

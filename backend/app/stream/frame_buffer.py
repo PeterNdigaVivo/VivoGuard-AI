@@ -55,6 +55,18 @@ def _redis() -> redis.Redis:
     return redis.from_url(settings.redis_url, decode_responses=False)
 
 
+def current_frame_timestamp(health: object, *, now: float) -> float | None:
+    """Validate the timestamp of the last actual frame in a health record."""
+    value = health.get("last_frame_at") if isinstance(health, dict) else None
+    if isinstance(value, bool):
+        return None
+    try:
+        timestamp = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return timestamp if 0 < timestamp <= now else None
+
+
 class FrameBuffer:
     def __init__(self, r: redis.Redis | None = None):
         self.r = r or _redis()
@@ -139,13 +151,10 @@ class FrameBuffer:
             return None
         try:
             health = json.loads(raw_health)
-            value = health.get("last_frame_at") if isinstance(health, dict) else None
-            if isinstance(value, bool):
-                return None
-            timestamp = float(value)
-        except (TypeError, ValueError, OverflowError):
+        except (TypeError, ValueError):
             return None
-        return (timestamp, jpeg) if 0 < timestamp <= time.time() else None
+        timestamp = current_frame_timestamp(health, now=time.time())
+        return (timestamp, jpeg) if timestamp is not None else None
 
     def health_many(self, camera_ids: list[int]) -> dict[int, dict]:
         """Batched health() — one MGET instead of N round-trips. Cameras

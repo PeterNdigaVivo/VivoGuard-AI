@@ -8,6 +8,7 @@ from unittest.mock import Mock
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import create_engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -20,6 +21,7 @@ from app.config import settings
 from app.database import Base, get_db
 from app.deps import get_current_user
 from app.integrations.odoo_pos import normalise_odoo_event
+from app.stream.frame_buffer import FrameBuffer
 from app.models import (
     AssuranceCase, Camera, CriticalZoneRequirement, GovernanceAuditLog,
     OperationalEvent, RecordingClip, RiskReview, Store, Zone,
@@ -204,6 +206,84 @@ def test_assurance_agents_resolve_cases_when_conditions_clear():
         assert alert_quality.resolved_at is not None
 
 
+@pytest.mark.parametrize(("frame_offset", "legacy_online", "passes"), [
+    (0, False, True),
+    (-30, False, True),
+    (-31, True, False),
+    (1, True, False),
+    ("invalid", True, False),
+    (None, True, False),
+])
+def test_coverage_uses_live_frame_time_instead_of_saved_camera_state(
+    monkeypatch, frame_offset, legacy_online, passes,
+):
+    now = datetime(2026, 8, 21, 12, 0, tzinfo=timezone.utc)
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        store = Store(name="Coverage test store", country="Kenya")
+        db.add(store)
+        db.flush()
+        camera = Camera(
+            name="Camera", brand="generic", connection_type="lan_rtsp", host="127.0.0.1",
+            store_id=store.id, status="online" if legacy_online else "pending",
+            last_seen_at=now if legacy_online else None,
+        )
+        db.add(camera)
+        for name in ("Entrance", "Cash point"):
+            db.add(CriticalZoneRequirement(
+                name=name, store_id=store.id, zone_kind="entrance",
+                max_frame_age_seconds=30, requires_incident_clip=False,
+            ))
+        db.flush()
+        rows = {}
+        if frame_offset is not None:
+            last_frame = (
+                now.timestamp() + frame_offset if type(frame_offset) is int else frame_offset
+            )
+            rows[camera.id] = {"last_frame_at": last_frame, "last_health_at": now.timestamp()}
+        health_many = Mock(return_value=rows)
+        monkeypatch.setattr(FrameBuffer, "health_many", health_many)
+
+        results = assess_coverage(db, now)
+
+        assert [r["status"] for r in results] == [("pass" if passes else "critical")] * 2
+        assert [r["fresh_camera_ids"] for r in results] == [[camera.id] if passes else []] * 2
+        health_many.assert_called_once_with([camera.id])
+
+
+def test_coverage_keeps_existing_cases_open_during_telemetry_outage(monkeypatch):
+    now = datetime(2026, 8, 21, 12, 0, tzinfo=timezone.utc)
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        store = Store(name="Coverage test store", country="Kenya")
+        db.add(store)
+        db.flush()
+        db.add(Camera(name="Camera", brand="generic", connection_type="lan_rtsp",
+                      host="127.0.0.1", store_id=store.id, status="online", last_seen_at=now))
+        req = CriticalZoneRequirement(name="Entrance", store_id=store.id, zone_kind="entrance")
+        db.add(req)
+        db.flush()
+        case = AssuranceCase(
+            dedup_key=f"coverage:{req.id}:insufficient_fresh_cameras", case_type="coverage_gap",
+            severity="critical", status="open", title="Existing coverage issue",
+        )
+        db.add(case)
+        db.commit()
+        monkeypatch.setattr(FrameBuffer, "health_many", Mock(
+            side_effect=RedisConnectionError("synthetic Redis failure"),
+        ))
+
+        [result] = assess_coverage(db, now, persist=True)
+
+        assert result["status"] == "warning"
+        assert result["issues"] == ["camera_frame_telemetry_unavailable"]
+        assert result["clip_retrievable"] is False
+        assert case.status == "open"
+        assert db.query(AssuranceCase).count() == 1
+
+
 @pytest.mark.parametrize(("source_state", "clip_ok"), [
     ("current", True),
     ("older_candidate_valid", True),
@@ -259,6 +339,10 @@ def test_coverage_requires_a_current_recording_with_media(
                 status="recording",
             ))
         db.commit()
+
+        monkeypatch.setattr(FrameBuffer, "health_many", Mock(return_value={
+            camera.id: {"last_frame_at": now.timestamp()},
+        }))
 
         [result] = assess_coverage(db, now, persist=True)
 
