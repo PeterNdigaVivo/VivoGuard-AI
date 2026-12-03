@@ -2,6 +2,7 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from app.stream.http_snapshot_worker import HttpSnapshotWorker
 
@@ -165,6 +166,65 @@ def test_stopped_snapshot_worker_discards_in_flight_result(outcome):
 
     buffer.push_frame.assert_not_called()
     buffer.update_health.assert_called_once_with(11, fps=0, error="Starting HTTP snapshot poller…")
+
+
+def test_snapshot_keeps_polling_after_redis_errors(monkeypatch):
+    buffer = Mock()
+    buffer.push_frame.side_effect = [RedisConnectionError("frame write failed"), None, None]
+    buffer.update_health.side_effect = [
+        RedisConnectionError("startup status failed"),
+        RedisConnectionError("FPS status failed"),
+        None,
+    ]
+    worker = HttpSnapshotWorker(11, "https://camera.invalid/snapshot", buffer=buffer)
+    client = Mock()
+    client.get.return_value = httpx.Response(200, content=JPEG)
+    worker._client = client
+    wait = Mock(side_effect=[False, False, True])
+    camera_backoff = Mock()
+    monkeypatch.setattr(worker._stop_event, "wait", wait)
+    monkeypatch.setattr(worker.backoff, "fail", camera_backoff)
+    monkeypatch.setattr(
+        "app.stream.http_snapshot_worker.time",
+        Mock(time=Mock(side_effect=[100.0, 106.0, 112.0])),
+    )
+
+    worker.run()
+
+    assert client.get.call_count == 3
+    assert [call.args for call in wait.call_args_list] == [(0.5,)] * 3
+    assert buffer.push_frame.call_count == 3
+    buffer.update_health.assert_called_with(11, fps=1 / 6, error=None)
+    camera_backoff.assert_not_called()
+    client.close.assert_called_once_with()
+
+
+def test_snapshot_retries_a_camera_error_when_redis_health_is_unavailable(monkeypatch):
+    buffer = Mock()
+    buffer.update_health.side_effect = RedisConnectionError("status write failed")
+    worker = HttpSnapshotWorker(11, "https://camera.invalid/snapshot", buffer=buffer)
+    fetch = Mock(side_effect=[httpx.ReadTimeout("synthetic camera timeout"), JPEG])
+    monkeypatch.setattr(worker, "_get_jpeg", fetch)
+    monkeypatch.setattr(worker.backoff, "fail", lambda: 5)
+    clock = [100.0]
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+        return seconds == 0.5
+
+    monkeypatch.setattr(worker._stop_event, "wait", wait)
+    monkeypatch.setattr(
+        "app.stream.http_snapshot_worker.time",
+        Mock(time=lambda: clock[0], monotonic=lambda: clock[0]),
+    )
+
+    worker.run()
+
+    assert fetch.call_count == 2
+    assert waits == [5, 0.5]
+    buffer.push_frame.assert_called_once_with(11, JPEG)
 
 
 def test_snapshot_worker_closes_client_when_polling_exits(monkeypatch):

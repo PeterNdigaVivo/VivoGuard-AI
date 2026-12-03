@@ -25,6 +25,7 @@ import time
 from math import ceil
 
 import httpx
+from redis.exceptions import RedisError
 
 from app.stream.frame_buffer import FrameBuffer
 from app.stream.reconnect import Backoff
@@ -118,30 +119,24 @@ class HttpSnapshotWorker(threading.Thread):
         finally:
             self._close_client()
 
+    def _report_health(self, *, fps: float, error: str | None = None) -> None:
+        try:
+            self.buffer.update_health(self.camera_id, fps=fps, error=error)
+        except RedisError:
+            log.debug("camera %s: HTTP snapshot health write unavailable", self.camera_id)
+
     def _poll_snapshots(self) -> None:
         if self._stop_event.is_set():
             return
         log.info("camera %s: starting HTTP-snapshot worker (%dfps, %s)",
                  self.camera_id, self.fps, self._redacted_url())
-        self.buffer.update_health(self.camera_id, fps=0,
-                                  error="Starting HTTP snapshot poller…")
+        self._report_health(fps=0, error="Starting HTTP snapshot poller…")
         sleep_s = 1.0 / self.fps
         last_emit = time.time()
         frames_in_window = 0
         while not self._stop_event.is_set():
             try:
                 jpeg = self._get_jpeg()
-                if self._stop_event.is_set():
-                    return
-                self.buffer.push_frame(self.camera_id, jpeg)
-                frames_in_window += 1
-                now = time.time()
-                if now - last_emit >= 5:
-                    observed = frames_in_window / (now - last_emit)
-                    self.buffer.update_health(self.camera_id, fps=observed)
-                    frames_in_window = 0
-                    last_emit = now
-                self.backoff.succeed()
             except Exception as e:
                 if self._stop_event.is_set():
                     return
@@ -150,21 +145,35 @@ class HttpSnapshotWorker(threading.Thread):
                 else:
                     msg = redact_stream_credentials(str(e))[:200]
                 log.warning("camera %s HTTP snapshot failed: %s", self.camera_id, msg)
-                self.buffer.update_health(self.camera_id, fps=0,
-                                          error=f"HTTP snapshot: {msg}")
+                self._report_health(fps=0, error=f"HTTP snapshot: {msg}")
                 wait = self.backoff.fail()
                 deadline = time.monotonic() + wait
                 while not self._stop_event.is_set():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
-                    self.buffer.update_health(
-                        self.camera_id, fps=0,
-                        error=f"Retrying in {ceil(remaining)}s (last: {msg[:140]})",
+                    self._report_health(
+                        fps=0, error=f"Retrying in {ceil(remaining)}s (last: {msg[:140]})",
                     )
                     if self._stop_event.wait(min(5, remaining)):
                         return
                 continue
+
+            if self._stop_event.is_set():
+                return
+            self.backoff.succeed()
+            try:
+                self.buffer.push_frame(self.camera_id, jpeg)
+            except RedisError:
+                log.debug("camera %s: HTTP snapshot frame write unavailable", self.camera_id)
+            else:
+                frames_in_window += 1
+                now = time.time()
+                if now - last_emit >= 5:
+                    observed = frames_in_window / (now - last_emit)
+                    self._report_health(fps=observed)
+                    frames_in_window = 0
+                    last_emit = now
             if self._stop_event.wait(sleep_s):
                 return
 
