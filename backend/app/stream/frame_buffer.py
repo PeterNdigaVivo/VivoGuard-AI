@@ -132,6 +132,18 @@ class FrameBuffer:
         raw = self.r.get(f"vg:health:{camera_id}")
         return json.loads(raw) if raw else None
 
+    def last_frame_timestamp(self, camera_id: int) -> float | None:
+        """Return a valid frame heartbeat for inference deduplication."""
+        try:
+            health = self.health(camera_id)
+            value = health.get("last_frame_at") if isinstance(health, dict) else None
+            if isinstance(value, bool):
+                return None
+            timestamp = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return timestamp if 0 < timestamp <= time.time() else None
+
     def health_many(self, camera_ids: list[int]) -> dict[int, dict]:
         """Batched health() — one MGET instead of N round-trips. Cameras
         with no health row (or an unparseable one) are simply absent from

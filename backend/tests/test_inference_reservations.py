@@ -797,9 +797,13 @@ def test_standard_coverage_does_not_clear_gaps_with_invalid_or_stale_frames(samp
     ("should_stop", 0),
     ("should_terminate", 1),
 ])
-@pytest.mark.parametrize("jpeg", [None, b"invalid jpeg"])
+@pytest.mark.parametrize(("jpeg", "frame_timestamp"), [
+    (None, None),
+    (b"invalid jpeg", 1.0),
+    (b"unverified frame time", None),
+])
 def test_worker_shutdown_releases_camera_lease_after_current_poll(
-    monkeypatch, shutdown_flag, exit_code, jpeg,
+    monkeypatch, shutdown_flag, exit_code, jpeg, frame_timestamp,
 ):
     from contextlib import nullcontext
 
@@ -843,9 +847,12 @@ def test_worker_shutdown_releases_camera_lease_after_current_poll(
         return jpeg
 
     poll = MagicMock(side_effect=poll_frame)
+    timestamp = MagicMock(return_value=frame_timestamp)
+    image_open = MagicMock(side_effect=ValueError("synthetic invalid JPEG"))
+    monkeypatch.setattr(inference_worker.Image, "open", image_open)
     monkeypatch.setattr(
         inference_worker, "FrameBuffer",
-        lambda: SimpleNamespace(latest_jpeg=poll, health=lambda _id: {"last_frame_at": 1.0}),
+        lambda: SimpleNamespace(latest_jpeg=poll, last_frame_timestamp=timestamp),
     )
 
     task = inference.run_camera_inference
@@ -856,6 +863,8 @@ def test_worker_shutdown_releases_camera_lease_after_current_poll(
         task.pop_request()
 
     poll.assert_called_once_with(camera_id, prefer_overlay=False)
+    assert timestamp.call_count == int(jpeg is not None)
+    assert image_open.call_count == int(frame_timestamp is not None)
     assert lock not in redis.values
     assert heartbeat not in redis.values
     assert inference.LAST_RUN_KEY_FMT.format(camera_id=camera_id) not in redis.values

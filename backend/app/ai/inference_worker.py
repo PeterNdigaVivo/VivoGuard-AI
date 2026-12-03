@@ -525,10 +525,9 @@ def run_for_camera(camera_id: int, *, max_seconds: int = 0,
             if not jpeg:
                 time.sleep(poll_interval)
                 continue
-            health = buffer.health(camera_id) or {}
-            ts = float(health.get("last_frame_at") or 0.0)
-            if ts <= last_seen_ts:
-                # Same frame as last loop — skip.
+            ts = buffer.last_frame_timestamp(camera_id)
+            if ts is None or ts <= last_seen_ts:
+                # Only valid timestamps can advance the frame cursor.
                 time.sleep(poll_interval)
                 continue
             # Stream resumed after a long outage — reset the tracker so stale

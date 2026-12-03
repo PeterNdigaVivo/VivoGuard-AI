@@ -67,6 +67,22 @@ def test_timestamped_read_requires_matching_frame_metadata(
     redis_client.get.assert_not_called()
 
 
+@pytest.mark.parametrize("invalid", [
+    None, b"[]", b"{broken", b'{"last_frame_at":true}',
+    b'{"last_frame_at":"NaN"}', b'{"last_frame_at":"Infinity"}',
+    b'{"last_frame_at":"unknown"}', b'{"last_frame_at":0}',
+    b'{"last_frame_at":101}',
+])
+def test_inference_timestamp_rejects_invalid_health_and_recovers(monkeypatch, invalid):
+    redis_client = Mock()
+    redis_client.get.side_effect = [invalid, b'{"last_frame_at":"98.5"}']
+    monkeypatch.setattr(frame_buffer, "time", SimpleNamespace(time=lambda: 100.0))
+    buffer = frame_buffer.FrameBuffer(redis_client)
+
+    assert buffer.last_frame_timestamp(7) is None
+    assert buffer.last_frame_timestamp(7) == 98.5
+
+
 @pytest.fixture
 def isolated_redis():
     socket = os.environ.get("VG_FRAME_BUFFER_TEST_SOCKET")
