@@ -37,6 +37,7 @@ from app.utils.evidence_files import (
 )
 
 router = APIRouter(prefix="/operations", tags=["operations-assurance"])
+_require_coverage_writer = require_role("admin", "operator")
 
 
 class RequirementIn(BaseModel):
@@ -264,9 +265,13 @@ def create_requirement(body: RequirementIn, db: Session = Depends(get_db),
 
 @router.get("/coverage")
 def coverage(persist: bool = False, db: Session = Depends(get_db),
-             _user=Depends(get_current_user)):
+             user=Depends(get_current_user)):
+    if persist:
+        _require_coverage_writer(user)
     results = assess_coverage(db, persist=persist)
     if persist:
+        _audit(db, user, "assurance.coverage_assessed", "system", "operations",
+               {"coverage_requirements": len(results)})
         db.commit()
     return {"requirements": len(results), "results": results,
             "note": "A pass is based on configured requirements and current telemetry; it is not proof of deployment."}

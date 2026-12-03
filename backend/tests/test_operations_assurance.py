@@ -3,18 +3,22 @@ import hashlib
 import hmac
 import os
 from types import SimpleNamespace
+from unittest.mock import Mock
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.api import operations
 from app.api.operations import (
     MissedEventIn, OperationalEventIn, _ingest_event, _verify_odoo_signature, report_missed_event,
 )
 from app.config import settings
-from app.database import Base
+from app.database import Base, get_db
+from app.deps import get_current_user
 from app.integrations.odoo_pos import normalise_odoo_event
 from app.models import (
     AssuranceCase, Camera, CriticalZoneRequirement, GovernanceAuditLog,
@@ -124,6 +128,46 @@ def test_odoo_intake_still_raises_unrelated_integrity_errors():
         assert db.query(OperationalEvent).count() == 0
         assert db.query(RiskReview).count() == 0
         assert db.query(GovernanceAuditLog).count() == 0
+
+
+@pytest.mark.parametrize(("role", "persist", "expected_status"), [
+    ("viewer", False, 200),
+    ("viewer", True, 403),
+    ("operator", True, 200),
+    ("admin", True, 200),
+])
+def test_coverage_persistence_requires_operator_role_and_is_audited(
+    monkeypatch, role, persist, expected_status,
+):
+    user = SimpleNamespace(id=17, role=role)
+    db = Mock()
+    evaluate = Mock(return_value=[{"status": "pass"}])
+    monkeypatch.setattr(operations, "assess_coverage", evaluate)
+    app = FastAPI()
+    app.include_router(operations.router)
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[get_db] = lambda: db
+
+    with TestClient(app) as client:
+        response = client.get("/operations/coverage", params={"persist": persist})
+
+    assert response.status_code == expected_status
+    if expected_status == 403:
+        evaluate.assert_not_called()
+    else:
+        evaluate.assert_called_once_with(db, persist=persist)
+        assert response.json()["requirements"] == 1
+    if expected_status == 200 and persist:
+        db.add.assert_called_once()
+        audit = db.add.call_args.args[0]
+        assert isinstance(audit, GovernanceAuditLog)
+        assert audit.actor_user_id == user.id
+        assert audit.action == "assurance.coverage_assessed"
+        assert audit.details == {"coverage_requirements": 1}
+        db.commit.assert_called_once_with()
+    else:
+        db.add.assert_not_called()
+        db.commit.assert_not_called()
 
 
 def test_assurance_agents_resolve_cases_when_conditions_clear():
