@@ -837,6 +837,48 @@ def test_repair_closes_only_dead_attempt_even_without_a_fresh_frame(
         start.assert_not_called()
 
 
+def test_repair_preserves_live_output_with_missing_pid_tracking(monkeypatch, tmp_path):
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)
+    broker = _RepairRedis()
+    broker.values.pop("vg:recording:pid:2", None)
+    broker.values.pop("vg:recording:pid:3", None)
+    live_path = str(tmp_path / "current" / "2.mp4")
+    other_path = str(tmp_path / "previous" / "3.mp4")
+    owned = {202: live_path, 303: other_path}
+    monkeypatch.setattr(recorder, "_owned_recorder_outputs", lambda: owned)
+    monkeypatch.setattr(recorder, "_key_cameras", lambda _db: [
+        SimpleNamespace(id=2), SimpleNamespace(id=3),
+    ])
+    started = Mock(return_value=True)
+    monkeypatch.setattr(recorder, "_start_camera", started)
+    monkeypatch.setattr(recorder.time, "sleep", lambda _seconds: None)
+
+    with session() as db:
+        untracked = RecordingClip(
+            camera_id=2, window_id="current", file_path=live_path,
+            started_at=datetime.now(timezone.utc), status="recording",
+        )
+        previous = RecordingClip(
+            camera_id=3, window_id="previous", file_path=other_path,
+            started_at=datetime.now(timezone.utc), status="recording",
+        )
+        db.add_all([untracked, previous])
+        db.commit()
+
+        assert _repair_missing_recordings(db, broker, "current", 600) == 1
+        assert untracked.status == "recording"
+        assert [call.args[2].id for call in started.call_args_list] == [3]
+        assert "vg:recording:repair:2" not in broker.locks
+
+        owned.pop(202)
+        assert _repair_missing_recordings(db, broker, "current", 600) == 1
+        assert untracked.status == "completed"
+        assert previous.status == "recording"
+        assert [call.args[2].id for call in started.call_args_list] == [3, 2]
+
+
 def test_repairs_only_missing_live_recorders_with_retry_bound(monkeypatch) -> None:
     cameras = [
         SimpleNamespace(id=camera_id, store_id=1) for camera_id in range(1, 4)

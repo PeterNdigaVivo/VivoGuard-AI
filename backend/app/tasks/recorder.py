@@ -937,11 +937,29 @@ def _repair_missing_recordings(
     db, r, window_id: str, seconds: int, *, previous_window_id: str | None = None,
 ) -> int:
     """Restart only missing live-camera recorders, with bounded retries."""
+    from app.models import RecordingClip
+
     cameras = {int(camera.id): camera for camera in _key_cameras(db)}
-    active_ids, _, starting_ids, dead_paths = _recording_coverage_ids(r, window_id, set(cameras))
-    _close_dead_recording_attempts(db, window_id, dead_paths)
+    active_ids, live_ids, starting_ids, dead_paths = _recording_coverage_ids(r, window_id, set(cameras))
+    repair_ids = set(cameras) - active_ids - starting_ids
+    untracked_ids = repair_ids - live_ids
+    live_paths = set(_owned_recorder_outputs().values()) if untracked_ids or dead_paths else set()
+    if untracked_ids and live_paths:
+        # Redis may lose individual PID keys while their processes keep writing.
+        # Use exact output paths from current-window rows before starting a replacement.
+        untracked_writers = (
+            db.query(RecordingClip.camera_id)
+            .filter(RecordingClip.window_id == window_id,
+                    RecordingClip.status == "recording",
+                    RecordingClip.camera_id.in_(untracked_ids),
+                    RecordingClip.file_path.in_(live_paths))
+            .all()
+        )
+        repair_ids.difference_update(camera_id for (camera_id,) in untracked_writers)
+    _close_dead_recording_attempts(db, window_id, dead_paths - live_paths)
+
     repaired = 0
-    for camera_id in sorted(set(cameras) - active_ids - starting_ids):
+    for camera_id in sorted(repair_ids):
         # Do not create futile rows for an offline feed, and do not retry a
         # camera more than once per five minutes when a second RTSP connection
         # is refused. The authoritative streamer remains untouched.
