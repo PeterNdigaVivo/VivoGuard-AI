@@ -1076,6 +1076,42 @@ def test_tick_limits_prior_window_proof_to_rollover(monkeypatch, tmp_path, now, 
     assert repair.call_args.kwargs == {"previous_window_id": proof_window}
 
 
+def test_mid_window_recovery_respects_per_camera_retry_cooldowns(monkeypatch, tmp_path):
+    now = _at(10)
+    window_id, _, _ = _current_window(now)
+    cameras = [SimpleNamespace(id=7), SimpleNamespace(id=8)]
+    broker = _RepairRedis()
+    broker.values[recorder._CURRENT_WINDOW_KEY] = window_id
+    broker.locks.add("vg:recording:repair:8")
+    db = Mock()
+    launch = Mock(return_value=False)
+    publish = Mock()
+    monkeypatch.setattr(recorder.settings, "recording_enabled", True)
+    monkeypatch.setattr(recorder.settings, "recordings_dir", str(tmp_path))
+    monkeypatch.setattr("app.database.SessionLocal", lambda: nullcontext(db))
+    monkeypatch.setattr(recorder, "_redis", lambda: broker)
+    monkeypatch.setattr(recorder, "_eat_now", lambda: now)
+    monkeypatch.setattr(recorder, "_any_recording_alive", lambda _broker: False)
+    monkeypatch.setattr(recorder, "_stop_all", Mock())
+    monkeypatch.setattr(recorder, "_close_window", Mock())
+    monkeypatch.setattr(recorder, "_key_cameras", lambda _db: cameras)
+    monkeypatch.setattr(recorder, "_start_camera", launch)
+    monkeypatch.setattr(recorder, "_publish_recording_health", publish)
+
+    recorder.tick.run()
+    recorder.tick.run()
+
+    assert [call.args[2].id for call in launch.call_args_list] == [7]
+    assert publish.call_count == 2
+
+    broker.locks.clear()  # Simulate expiration of both Redis cooldowns.
+    recorder.tick.run()
+
+    assert [call.args[2].id for call in launch.call_args_list] == [7, 7, 8]
+    assert all(call.args[3:] == (window_id, 4 * 3600) for call in launch.call_args_list)
+    assert publish.call_count == 3
+
+
 def test_overlapping_recorder_tick_skips_window_changes(monkeypatch, tmp_path):
     broker = Mock()
     connect = Mock(return_value=broker)

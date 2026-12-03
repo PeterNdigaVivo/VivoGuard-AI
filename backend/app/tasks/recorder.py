@@ -104,6 +104,7 @@ _RECORDER_FAILURE_REASONS = {
 }
 _TRACKING_TTL_GRACE_SECONDS = 10 * 60
 _REPAIR_SETTLE_SECONDS = 5
+_REPAIR_COOLDOWN_SECONDS = 5 * 60
 _RECORDING_OUTPUT_MAX_STALE_SECONDS = 180
 # Bound stalled socket reads even when there is no fresh frame to trigger repair.
 _RECORDER_RTSP_IO_TIMEOUT_US = 30_000_000
@@ -354,11 +355,18 @@ def _start_camera(db, r, cam, window_id: str, seconds: int) -> bool:
     return True
 
 
-def _start_window(db, r, window_id: str, seconds: int) -> int:
-    """Spawn one stream-copy ffmpeg per key camera. Returns count started."""
+def _reserve_repair(r, camera_id: int) -> bool:
+    return bool(r.set(
+        _REPAIR_KEY_FMT.format(cam=camera_id), "1", nx=True, ex=_REPAIR_COOLDOWN_SECONDS,
+    ))
+
+
+def _start_window(db, r, window_id: str, seconds: int, *, recovering: bool = False) -> int:
+    """Spawn one stream-copy ffmpeg per eligible camera. Returns count started."""
     started = sum(
         _start_camera(db, r, cam, window_id, seconds)
         for cam in _key_cameras(db)
+        if not recovering or _reserve_repair(r, int(cam.id))
     )
     db.commit()
     log.info("Started recording %d cameras for window %s", started, window_id)
@@ -938,8 +946,7 @@ def _repair_missing_recordings(
         if (not r.exists(f"vg:frame:{camera_id}")
                 and not recorder_was_proven):
             continue
-        if not r.set(_REPAIR_KEY_FMT.format(cam=camera_id), "1",
-                     nx=True, ex=300):
+        if not _reserve_repair(r, camera_id):
             continue
         if not _stop_tracked_camera_recorder(r, camera_id):
             continue
@@ -1055,9 +1062,10 @@ def _run_tick(r) -> None:
                         db, window_id,
                         ended_at=datetime.now(timezone.utc),
                     )
-                    _start_window(db, r, window_id, remaining)
-                log.warning("recorder: recovered mid-window %s after restart "
-                            "(%ds remaining)", window_id, remaining)
+                    started = _start_window(db, r, window_id, remaining, recovering=True)
+                if started:
+                    log.warning("recorder: launched %d mid-window recovery attempts for %s "
+                                "(%ds remaining)", started, window_id, remaining)
         else:
             remaining = int((wstart.timestamp() + seconds) - now_eat.timestamp())
             if remaining > 30:
