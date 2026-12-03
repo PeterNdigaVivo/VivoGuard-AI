@@ -194,10 +194,12 @@ class BatchShadowCoordinator:
         """Decode at most one bounded batch, never the entire camera fleet."""
         decoded = []
         for candidate in selected:
-            jpeg = self.buffer.latest_jpeg(
-                candidate.camera_id, prefer_overlay=False,
-            )
-            if not jpeg:
+            buffered = self.buffer.latest_timestamped_jpeg(candidate.camera_id)
+            if buffered is None:
+                continue
+            frame_ts, jpeg = buffered
+            if (frame_ts < candidate.frame_ts
+                    or frame_ts <= self.last_processed_ts.get(candidate.camera_id, 0.0)):
                 continue
             try:
                 image = Image.open(io.BytesIO(jpeg)).convert("RGB")
@@ -209,9 +211,9 @@ class BatchShadowCoordinator:
                     candidate.camera_id, exc,
                 )
                 # Do not retry a permanently malformed frame forever.
-                self.last_processed_ts[candidate.camera_id] = candidate.frame_ts
+                self.last_processed_ts[candidate.camera_id] = frame_ts
                 continue
-            decoded.append(replace(candidate, frame=frame))
+            decoded.append(replace(candidate, frame_ts=frame_ts, frame=frame))
         return decoded
 
     def process_once(self, *, now: float | None = None) -> int:

@@ -46,10 +46,9 @@ class _Buffer:
     def health(self, camera_id):
         return {"last_frame_at": float(camera_id)}
 
-    def latest_jpeg(self, camera_id, *, prefer_overlay):
-        assert prefer_overlay is False
+    def latest_timestamped_jpeg(self, camera_id):
         self.reads.append(camera_id)
-        return self.jpeg
+        return float(camera_id), self.jpeg
 
 
 def test_risk_priority_is_bounded_and_detector_driven():
@@ -115,6 +114,40 @@ def test_coordinator_decodes_only_the_selected_bounded_batch():
     assert len(decoded) == 8
     assert len(coordinator.buffer.reads) == 8
     assert all(candidate.frame is not None for candidate in decoded)
+
+
+def test_shadow_counts_the_verified_frame_only_once(monkeypatch):
+    coordinator = BatchShadowCoordinator()
+    coordinator.redis = _Redis()
+    coordinator.buffer = _Buffer()
+    coordinator.specs = {1: ("model.pt", 1)}
+    coordinator.last_refresh = 100.0
+    requests = []
+    newest = iter([None, 1.5, 2.0, 2.0, 3.0])
+
+    def matching_frame(camera_id):
+        assert camera_id == 1
+        timestamp = next(newest)
+        return (timestamp, coordinator.buffer.jpeg) if timestamp is not None else None
+
+    def run_inference(frames, **_kwargs):
+        requests.append(len(frames))
+        return [[] for _ in frames]
+
+    # The offered frame is at 2.0. A mismatched legacy frame or older JPEG
+    # cannot satisfy the selection. A subsequent repeat is the same work.
+    monkeypatch.setattr(coordinator, "candidates", lambda: [
+        BatchCandidate(camera_id=1, frame_ts=2.0, frame=None, weights="model.pt"),
+    ])
+    monkeypatch.setattr(coordinator.buffer, "latest_timestamped_jpeg", matching_frame)
+    monkeypatch.setattr(coordinator_module, "infer_batch", run_inference)
+
+    assert [coordinator.process_once(now=100.0 + offset) for offset in range(5)] == [0, 0, 1, 0, 1]
+    assert coordinator.last_processed_ts == {1: 3.0}
+    assert requests == [1, 1]
+    payload, _ = coordinator.redis.values[coordinator_module.HEALTH_KEY]
+    assert payload["frames_by_camera"] == {"1": 2}
+    assert payload["frames_processed"] == 2
 
 
 def test_shadow_process_records_telemetry_without_emitting_results(monkeypatch):
