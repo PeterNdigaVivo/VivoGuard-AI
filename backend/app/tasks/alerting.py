@@ -20,6 +20,7 @@ from datetime import datetime, timezone, timedelta
 import redis
 
 from app.config import settings
+from app.stream.frame_buffer import FrameBuffer, current_frame_timestamp
 from app.tasks.celery_app import celery_app
 from app.tasks.briefings import _send_whatsapp, _format_whatsapp_recipient
 from app.utils.business_hours import is_store_open
@@ -538,68 +539,54 @@ def prune_checkout_snapshots() -> None:
 
 @celery_app.task(name="alerting.camera_health_check", ignore_result=True)
 def camera_health_check() -> None:
-    """Walk active cameras during their store's business hours. Any
-    camera whose `last_seen_at` is older than 5 minutes earns a
-    WhatsApp nudge (deduped per-camera per-30-minutes)."""
+    """Notify when an in-hours camera feed has no recent frame."""
     from app.database import SessionLocal
     from app.models import Camera, Store
-    from app.utils.business_hours import is_store_open
 
     r = _redis()
     now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(seconds=CAMERA_OFFLINE_THRESHOLD_SECONDS)
-
     with SessionLocal() as db:
-        cameras = db.query(Camera).filter(Camera.ai_enabled == True).all()  # noqa: E712
-        for cam in cameras:
-            if cam.store_id is None:
+        cameras = [
+            (camera, store)
+            for camera, store in db.query(Camera, Store)
+            .join(Store, Store.id == Camera.store_id)
+            .filter(Camera.ai_enabled.is_(True), Camera.is_deleted.is_(False))
+            .order_by(Camera.id)
+            .all()
+            if is_store_open(store, now)
+        ]
+        if not cameras:
+            return
+        try:
+            health = FrameBuffer(r).health_many([camera.id for camera, _store in cameras])
+        except redis.exceptions.RedisError:
+            log.warning("camera health: frame telemetry unavailable")
+            return
+
+        observed_at = datetime.now(timezone.utc).timestamp()
+        for camera, store in cameras:
+            start_key = f"vg:cam_offline:start:{camera.id}"
+            sent_key = f"vg:cam_offline:sent:{camera.id}"
+            frame_at = current_frame_timestamp(health.get(camera.id), now=observed_at)
+            if frame_at is not None and observed_at - frame_at <= CAMERA_OFFLINE_THRESHOLD_SECONDS:
+                r.delete(start_key, sent_key)
                 continue
-            store = db.get(Store, cam.store_id)
-            if not store or not is_store_open(store, now):
-                continue   # we only nudge during operating hours
-
-            last_seen = cam.last_seen_at
-            if last_seen is not None and last_seen.tzinfo is None:
-                last_seen = last_seen.replace(tzinfo=timezone.utc)
-
-            if last_seen is not None and last_seen >= cutoff:
-                # Online — clear any latched outage marker.
-                r.delete(f"vg:cam_offline:start:{cam.id}")
-                r.delete(f"vg:cam_offline:sent:{cam.id}")
-                continue
-
-            start_key = f"vg:cam_offline:start:{cam.id}"
-            sent_key  = f"vg:cam_offline:sent:{cam.id}"
 
             if not r.get(start_key):
-                # First detection — record start, hold off on alerting.
-                r.set(start_key, str(int(now.timestamp())),
-                      ex=24 * 3600)
+                # Give the feed another poll before notifying.
+                r.set(start_key, str(int(observed_at)), ex=24 * 3600)
                 continue
-
             if r.get(sent_key):
                 continue
 
-            # Compute uptime over the last 24h: fraction of the last
-            # 24h where the camera was reporting frames. Approximated
-            # using the last_seen field — if last_seen < 24h ago, the
-            # camera was up until that moment, so:
-            #   uptime = (now - 24h until last_seen) / 24h
-            window_start = now - timedelta(hours=24)
-            if last_seen is None or last_seen < window_start:
-                uptime_pct = 0
+            if frame_at is None:
+                detail = "No recent frame observed."
             else:
-                up_seconds = (last_seen - window_start).total_seconds()
-                uptime_pct = max(0, min(100, int(up_seconds / (24 * 3600) * 100)))
-
-            last_seen_str = last_seen.astimezone(timezone.utc).strftime("%H:%M UTC") \
-                if last_seen else "never"
-            body = (f"⚠️ Camera offline: {cam.name} at {store.name}. "
-                    f"Last seen {last_seen_str}. 24h uptime {uptime_pct}%.")
-            recipients = _dashboard_recipients()
-            sent = _send_whatsapp(recipients, body)
-            log.info("camera health: %s (%s) offline → %d WhatsApp sent",
-                     cam.name, store.name, sent)
+                last_frame = datetime.fromtimestamp(frame_at, tz=timezone.utc).strftime("%H:%M UTC")
+                detail = f"Last frame at {last_frame}."
+            body = f"⚠️ Camera feed unavailable: {camera.name} at {store.name}. {detail}"
+            sent = _send_whatsapp(_dashboard_recipients(), body)
+            log.info("camera health: camera=%s missing frames (%d notices sent)", camera.id, sent)
             r.set(sent_key, "1", ex=CAMERA_HEALTH_DEDUP_TTL_SECONDS)
 
 

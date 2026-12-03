@@ -299,7 +299,7 @@ celery_app.conf.update(
             "schedule": 60 * 60.0,
         },
         # Camera-offline WhatsApp nudge — every 60s the task scans
-        # ai_enabled cameras and fires when last_seen is > 5 min stale
+        # AI-enabled cameras and checks whether a frame arrived in the last 5 minutes
         # AND the store is currently within business hours.
         "camera-health-every-60s": {
             "task": "alerting.camera_health_check",
