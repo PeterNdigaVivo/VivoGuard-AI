@@ -171,9 +171,10 @@ def test_recording_recovery_requires_new_coverage_during_an_active_window(
     (True, 6, 5, None),
     (True, 6, 6, None),
     (True, 6, 7, "recording coverage 6/7 is below 7"),
-    (False, 0, 7, None),
+    (False, 0, 0, None),
+    (False, 0, 7, "recording window is inactive but a recovery minimum is set"),
 ])
-def test_post_restart_recording_enforces_minimum_in_active_window(
+def test_post_restart_recording_enforces_configured_minimum(
     window_active, recording, minimum, expected,
 ):
     heartbeat = {
@@ -256,6 +257,9 @@ class _BrokerSample:
         ({"last_run_ts": 970}, {}, 0, None),
         ({}, {"last_run_ts": 969}, 0, None),
         ({}, {"last_run_ts": NOW + 1}, 0, None),
+        ({}, {"window_active": False}, 0, None),
+        ({}, {"window_active": None}, 0, None),
+        ({}, {"window_active": "active"}, 0, None),
         ({}, {"cameras_recording": 5}, 0, None),
         ({}, {"cameras_recording": 8}, 0, None),
     ],
@@ -265,7 +269,7 @@ def test_release_sample_checks_live_priority_queues_and_current_coverage(
 ):
     broker = _BrokerSample(
         {**HEALTH, "inference_queue_depth": 39, "standard_cameras_overdue": 0, **inf},
-        {"last_run_ts": 981.5, "cameras_recording": 6, "cameras_expected": 7, **rec},
+        {"last_run_ts": 981.5, "window_active": True, "cameras_recording": 6, "cameras_expected": 7, **rec},
         {"inference.1\x06\x169": queue_depth},
     )
     assert read_release_sample(
@@ -277,6 +281,30 @@ def test_release_sample_checks_live_priority_queues_and_current_coverage(
         for name in ("inference.0", "inference.1")
         for priority in range(10)
     ]
+
+
+@pytest.mark.parametrize(("window_active", "minimum", "expected"), [
+    (True, 0, "no cameras recording in an active window (0/7)"),
+    (False, 0, None),
+    (False, 1, "recording window is inactive but a recovery minimum is set"),
+])
+def test_release_sample_requires_consistent_recording_recovery(window_active, minimum, expected):
+    broker = _BrokerSample(
+        {**HEALTH, "inference_queue_depth": 0, "standard_cameras_overdue": 0},
+        {"last_run_ts": 981.5, "window_active": window_active,
+         "cameras_recording": 0, "cameras_expected": 7},
+        {},
+    )
+    reasons = []
+
+    sample = read_release_sample(
+        broker, queue_names=["inference.0"], after=970,
+        min_fresh=8, min_recording=minimum, max_queue=5, now=NOW,
+        on_rejection=reasons.append,
+    )
+
+    assert sample == ((980, 8, 0, 2, 0, 0) if expected is None else None)
+    assert reasons == ([] if expected is None else [expected])
 
 
 @pytest.mark.parametrize(("overrides", "queue_depth", "expected"), [
@@ -291,7 +319,7 @@ def test_release_sample_reports_only_the_failed_check(overrides, queue_depth, ex
             **HEALTH, "inference_queue_depth": 39, "standard_cameras_overdue": 0,
             "private_message": "synthetic sensitive text", **overrides,
         },
-        {"last_run_ts": 981.5, "cameras_recording": 6, "cameras_expected": 7},
+        {"last_run_ts": 981.5, "window_active": True, "cameras_recording": 6, "cameras_expected": 7},
         {"inference.1\x06\x169": queue_depth},
     )
     reasons: list[str] = []

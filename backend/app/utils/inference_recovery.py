@@ -82,11 +82,13 @@ def recording_recovery_error(
         or not 0 <= recording <= expected
     ):
         return "invalid recording coverage"
-    if not window_active and recording:
-        return "recording count is inconsistent with an inactive window"
-    if window_active and expected and not recording:
+    if not window_active:
+        if recording:
+            return "recording count is inconsistent with an inactive window"
+        return "recording window is inactive but a recovery minimum is set" if min_recording else None
+    if expected and not recording:
         return f"no cameras recording in an active window ({recording}/{expected})"
-    if window_active and recording < min_recording:
+    if recording < min_recording:
         return f"recording coverage {recording}/{expected} is below {min_recording}"
     return None
 
@@ -157,39 +159,33 @@ def read_release_sample(
         return reject("recording or inference heartbeat unavailable or unreadable")
     if not inference_recovered(inference, now=observed_at):
         return reject("inference heartbeat invalid or critical coverage overdue")
-    if not isinstance(recording, dict):
-        return reject("recording heartbeat invalid")
     inference_age = _heartbeat_age(inference, observed_at)
-    recording_age = _heartbeat_age(recording, observed_at)
     if inference_age is None or not 0 <= inference_age < 90:
         return reject("inference heartbeat expired")
-    if recording_age is None or not 0 <= recording_age < 120:
-        return reject("recording heartbeat expired or has an invalid timestamp")
     stamp = float(inference["last_run_ts"])
-    if min(stamp, float(recording["last_run_ts"])) <= after:
-        return reject("inference or recording heartbeat predates the release cutoff")
+    if stamp <= after:
+        return reject("inference heartbeat predates the release cutoff")
+    recording_error = recording_recovery_error(
+        recording, now=observed_at, after=after, min_recording=min_recording,
+    )
+    if recording_error is not None:
+        return reject(recording_error)
 
     fresh = inference["cameras_fresh"]
     active = inference["cameras_actively_inferencing"]
-    recording_count = recording.get("cameras_recording")
-    expected_recording = recording.get("cameras_expected")
+    recording_count = recording["cameras_recording"]
     standard_overdue = inference.get("standard_cameras_overdue")
     dispatch_depth = inference.get("inference_queue_depth")
-    counts = (recording_count, expected_recording, standard_overdue, dispatch_depth, *depths)
+    counts = (standard_overdue, dispatch_depth, *depths)
     if len(depths) != 10 * len(queue_names) or any(
         type(count) is not int or count < 0 for count in counts
     ):
-        return reject("invalid recording, scheduling or broker counts")
+        return reject("invalid scheduling or broker counts")
     live_depth = sum(depths)
     if fresh < min_fresh:
         return reject(f"fresh camera coverage {fresh} is below {min_fresh}")
     if not 0 < active <= fresh:
         return reject("active inference count is inconsistent with fresh camera coverage")
-    if not min_recording <= recording_count <= expected_recording:
-        return reject(
-            f"recording coverage {recording_count}/{expected_recording} "
-            f"is outside the required range ({min_recording} to {expected_recording})"
-        )
     if standard_overdue != 0:
         return reject(f"standard cameras overdue: {standard_overdue}")
     if live_depth > max_queue:
