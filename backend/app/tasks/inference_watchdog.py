@@ -11,6 +11,7 @@ import redis
 
 from app.config import settings
 from app.tasks.celery_app import celery_app
+from app.utils.inference_recovery import INFERENCE_HEARTBEAT_MAX_AGE_SECONDS, _heartbeat_age
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +44,18 @@ def inference_health_problems(
 ) -> list[dict]:
     """Describe actionable failures without creating side effects."""
     problems: list[dict] = []
+    age = _heartbeat_age(authoritative or {}, now)
+    if (
+        age is None
+        or isinstance((authoritative or {}).get("last_run_ts"), bool)
+        or not 0 <= age < now
+        or age > INFERENCE_HEARTBEAT_MAX_AGE_SECONDS
+    ):
+        # Missing or expired telemetry cannot clear an outage or substantiate
+        # a current queue or camera-gap diagnosis.
+        problems.append({"code": "authoritative_heartbeat_unavailable"})
+        authoritative = None
+
     for queue, health in ((authoritative or {}).get("inference_shards") or {}).items():
         if not isinstance(health, dict):
             continue
@@ -149,7 +162,9 @@ def _signature(problems: list[dict]) -> str:
 def _problem_summary(problems: list[dict]) -> str:
     parts = []
     for problem in problems:
-        if problem["code"] == "shard_not_consuming":
+        if problem["code"] == "authoritative_heartbeat_unavailable":
+            parts.append("the inference supervisor has no current heartbeat")
+        elif problem["code"] == "shard_not_consuming":
             parts.append(
                 f"{problem['queue']} has {problem['queue_depth']} queued task(s) "
                 "and no active camera worker"

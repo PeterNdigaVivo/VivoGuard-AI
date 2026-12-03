@@ -1,4 +1,8 @@
 import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 from app.tasks import inference_watchdog
 from app.tasks.inference_watchdog import _signature, inference_health_problems
@@ -6,6 +10,7 @@ from app.tasks.inference_watchdog import _signature, inference_health_problems
 
 def test_watchdog_identifies_only_stalled_shards():
     authoritative = {
+        "last_run_ts": 990,
         "inference_shards": {
             "inference.0": {
                 "cameras": 30, "active": 8, "queue_depth": 22,
@@ -33,7 +38,7 @@ def test_watchdog_identifies_only_stalled_shards():
 
 def test_watchdog_does_not_require_disabled_shadow():
     assert inference_health_problems(
-        {"inference_shards": {}},
+        {"last_run_ts": 990, "inference_shards": {}},
         None,
         shadow_expected=False,
         now=1000,
@@ -45,6 +50,7 @@ def test_watchdog_does_not_require_disabled_shadow():
 def test_watchdog_reports_critical_camera_gap_without_gpu_shadow():
     problems = inference_health_problems(
         {
+            "last_run_ts": 990,
             "inference_shards": {},
             "critical_cameras_overdue": 2,
             "critical_camera_ids_overdue": [17, 23],
@@ -70,6 +76,7 @@ def test_watchdog_reports_critical_camera_gap_without_gpu_shadow():
 def test_watchdog_reports_standard_camera_gap_without_gpu_shadow():
     problems = inference_health_problems(
         {
+            "last_run_ts": 990,
             "inference_shards": {},
             "standard_cameras_overdue": 3,
             "standard_camera_ids_overdue": [31, 44, 52],
@@ -95,6 +102,7 @@ def test_watchdog_reports_standard_camera_gap_without_gpu_shadow():
 def test_watchdog_warns_before_standard_camera_gap_breaches_sla():
     problems = inference_health_problems(
         {
+            "last_run_ts": 990,
             "inference_shards": {},
             "standard_cameras_overdue": 0,
             "standard_max_gap_seconds": 725.0,
@@ -120,6 +128,7 @@ def test_watchdog_warns_before_standard_camera_gap_breaches_sla():
 def test_watchdog_does_not_duplicate_headroom_when_gap_is_overdue():
     problems = inference_health_problems(
         {
+            "last_run_ts": 990,
             "inference_shards": {},
             "standard_cameras_overdue": 1,
             "standard_camera_ids_overdue": [31],
@@ -141,7 +150,7 @@ def test_watchdog_does_not_duplicate_headroom_when_gap_is_overdue():
 
 def test_watchdog_reports_expected_missing_or_unsafe_shadow():
     assert inference_health_problems(
-        {"inference_shards": {}},
+        {"last_run_ts": 990, "inference_shards": {}},
         None,
         shadow_expected=True,
         now=1000,
@@ -150,7 +159,7 @@ def test_watchdog_reports_expected_missing_or_unsafe_shadow():
     ) == [{"code": "batch_shadow_missing"}]
 
     problems = inference_health_problems(
-        {"inference_shards": {}},
+        {"last_run_ts": 990, "inference_shards": {}},
         {
             "last_run_ts": 700,
             "authoritative": True,
@@ -166,6 +175,40 @@ def test_watchdog_reports_expected_missing_or_unsafe_shadow():
         "batch_shadow_stale", "batch_shadow_unsafe_mode",
         "batch_shadow_errors", "batch_shadow_schedule_wait",
     ]
+
+
+@pytest.mark.parametrize("timestamp", [None, "unknown", "NaN", "Infinity", True, 0, 879, 1001])
+def test_watchdog_rejects_unreliable_supervisor_heartbeat(timestamp):
+    health = {
+        "last_run_ts": timestamp, "standard_cameras_overdue": 3,
+        "inference_shards": {"inference.0": {"queue_depth": 12, "active": 0}},
+    }
+    assert inference_health_problems(
+        health, None, shadow_expected=True, now=1000,
+        max_shadow_age_seconds=120, max_schedule_wait_seconds=2,
+    ) == [{"code": "authoritative_heartbeat_unavailable"}, {"code": "batch_shadow_missing"}]
+
+
+def test_watchdog_keeps_outage_until_authoritative_heartbeat_returns(monkeypatch):
+    values = {
+        inference_watchdog.STATE_KEY: json.dumps({"signature": "previous", "first_seen_ts": 900}),
+        inference_watchdog.SENT_KEY: "already-sent",
+    }
+    broker = Mock()
+    broker.get.side_effect = values.get
+    broker.set.side_effect = lambda key, value, **_kwargs: values.__setitem__(key, value)
+    monkeypatch.setattr(inference_watchdog.redis, "from_url", lambda _url: broker)
+    monkeypatch.setattr(inference_watchdog, "time", SimpleNamespace(time=lambda: 1000))
+
+    inference_watchdog.inference_health_watchdog.run()
+
+    broker.delete.assert_not_called()
+    assert json.loads(values[inference_watchdog.STATE_KEY])["first_seen_ts"] == 900
+    assert values[inference_watchdog.SENT_KEY] == "already-sent"
+
+    values[inference_watchdog.AUTHORITATIVE_KEY] = json.dumps({"last_run_ts": 880})
+    inference_watchdog.inference_health_watchdog.run()
+    broker.delete.assert_called_once_with(inference_watchdog.STATE_KEY, inference_watchdog.SENT_KEY)
 
 
 def test_watchdog_signature_ignores_volatile_depth_and_age():
@@ -185,6 +228,7 @@ def test_watchdog_signature_ignores_volatile_depth_and_age():
 
 def test_watchdog_does_not_rearm_during_same_changing_outage(monkeypatch):
     authoritative = {
+        "last_run_ts": 990,
         "inference_shards": {
             "inference": {"cameras": 10, "active": 0, "queue_depth": 4},
         },
@@ -213,6 +257,7 @@ def test_watchdog_does_not_rearm_during_same_changing_outage(monkeypatch):
 
     fake_redis = FakeRedis()
     monkeypatch.setattr(inference_watchdog.redis, "from_url", lambda *_a: fake_redis)
+    monkeypatch.setattr(inference_watchdog, "time", SimpleNamespace(time=lambda: 1000))
 
     inference_watchdog.inference_health_watchdog.run()
 
@@ -233,6 +278,7 @@ def test_watchdog_does_not_rearm_during_same_changing_outage(monkeypatch):
 
 def test_watchdog_checks_notification_policy_before_session_detaches(monkeypatch):
     authoritative = {
+        "last_run_ts": 990,
         "inference_shards": {
             "inference": {"cameras": 10, "active": 0, "queue_depth": 4},
         },
@@ -303,6 +349,7 @@ def test_watchdog_checks_notification_policy_before_session_detaches(monkeypatch
     fake_redis = FakeRedis()
     sent = []
     monkeypatch.setattr(inference_watchdog.redis, "from_url", lambda *_a: fake_redis)
+    monkeypatch.setattr(inference_watchdog, "time", SimpleNamespace(time=lambda: 1000))
 
     import app.database
     import app.tasks.alerting
