@@ -22,9 +22,11 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from io import BytesIO
 from math import ceil
 
 import httpx
+from PIL import Image
 from redis.exceptions import RedisError
 
 from app.stream.frame_buffer import FrameBuffer
@@ -108,10 +110,22 @@ class HttpSnapshotWorker(threading.Thread):
             # Upstream response bodies can contain sensitive data and
             # this error is copied to logs and the camera health record.
             raise RuntimeError(f"HTTP {r.status_code}")
-        if not r.content or r.content[:3] != b"\xff\xd8\xff":
+        jpeg = r.content
+        if not jpeg.startswith(b"\xff\xd8\xff"):
             raise RuntimeError("response not a JPEG (got HTML / wrong endpoint?)")
+        # Some cameras append metadata after the end marker. Decode those
+        # responses to distinguish a complete image from a partial payload
+        # containing an earlier marker (for example in an EXIF thumbnail).
+        if not jpeg.rstrip(b"\x00 \t\r\n").endswith(b"\xff\xd9"):
+            if b"\xff\xd9" not in jpeg:
+                raise RuntimeError("incomplete JPEG response")
+            try:
+                with Image.open(BytesIO(jpeg)) as image:
+                    image.load()
+            except (OSError, ValueError, Image.DecompressionBombError):
+                raise RuntimeError("incomplete JPEG response") from None
         self._auth = auth
-        return r.content
+        return jpeg
 
     def run(self) -> None:
         try:

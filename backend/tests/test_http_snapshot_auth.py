@@ -1,19 +1,22 @@
+from io import BytesIO
 from unittest.mock import Mock
 
 import httpx
 import pytest
+from PIL import Image
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from app.stream.http_snapshot_worker import HttpSnapshotWorker
 
 
-JPEG = b"\xff\xd8\xffsynthetic"
+JPEG = b"\xff\xd8\xffsynthetic\xff\xd9"
 DIGEST_CHALLENGE = 'Digest realm="synthetic", nonce="test-nonce", qop="auth"'
 
 
 @pytest.mark.parametrize(("fallback_status", "fallback_body", "error"), [
     (403, b"rejected", "HTTP 403"),
     (200, b"<html>login</html>", "response not a JPEG"),
+    (200, JPEG[:-2], "incomplete JPEG response"),
 ])
 def test_failed_basic_fallback_does_not_block_later_digest_recovery(
     fallback_status, fallback_body, error,
@@ -65,6 +68,51 @@ def test_successful_basic_fallback_is_reused_on_next_snapshot():
 
     assert schemes == ["", "Basic", "Basic"]
 
+
+def test_snapshot_retries_incomplete_jpeg_without_publishing_it(monkeypatch, caplog):
+    buffer = Mock()
+    worker = HttpSnapshotWorker(9, "https://camera.invalid/snapshot", buffer=buffer)
+    padded_jpeg = JPEG + b"\x00 \r\n"
+    responses = iter([JPEG[:-2], padded_jpeg])
+
+    def endpoint(_request):
+        return httpx.Response(200, content=next(responses))
+
+    def finish_after_frame(*_args):
+        worker._stop_event.set()
+
+    buffer.push_frame.side_effect = finish_after_frame
+    monkeypatch.setattr(worker.backoff, "fail", lambda: 0)
+    with httpx.Client(transport=httpx.MockTransport(endpoint)) as client:
+        worker._client = client
+        worker.run()
+
+    buffer.push_frame.assert_called_once_with(9, padded_jpeg)
+    buffer.update_health.assert_any_call(9, fps=0, error="HTTP snapshot: incomplete JPEG response")
+    assert "synthetic" not in caplog.text
+
+
+def test_snapshot_accepts_decodable_jpeg_with_camera_trailer():
+    with BytesIO() as stream:
+        Image.new("RGB", (8, 8)).save(stream, "JPEG")
+        framed = stream.getvalue() + b"camera trailer"
+    worker = HttpSnapshotWorker(9, "https://camera.invalid/snapshot", buffer=Mock())
+
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, content=framed))
+    with httpx.Client(transport=transport) as client:
+        worker._client = client
+        assert worker._get_jpeg() == framed
+
+
+def test_snapshot_rejects_embedded_marker_without_decodable_image():
+    frame = JPEG + b"incomplete image"
+    worker = HttpSnapshotWorker(9, "https://camera.invalid/snapshot", buffer=Mock())
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, content=frame))
+
+    with httpx.Client(transport=transport) as client:
+        worker._client = client
+        with pytest.raises(RuntimeError, match="incomplete JPEG response"):
+            worker._get_jpeg()
 
 @pytest.mark.parametrize("status", [400, 403])
 def test_http_error_body_stays_out_of_camera_diagnostics(status, caplog):
