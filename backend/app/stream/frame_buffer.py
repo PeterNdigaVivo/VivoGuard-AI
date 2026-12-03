@@ -66,29 +66,28 @@ class FrameBuffer:
         with self.r.pipeline(transaction=True) as pipe:
             pipe.set(f"vg:frame:{camera_id}", jpeg, ex=ttl)
             pipe.set(f"vg:frame-meta:{camera_id}", metadata, ex=ttl)
+            self._merge_health(pipe, camera_id, {"last_frame_at": frame_at})
             pipe.execute()
         try:
             self.r.publish(f"vg:pub:frames:{camera_id}", jpeg)
         except Exception:
             pass
-        # Bump last_frame_at on the health record so the dashboard
-        # knows we have a real frame, not just a status write.
-        self._merge_health(camera_id, {"last_frame_at": frame_at})
 
     def update_health(self, camera_id: int, *, fps: float,
                       error: Optional[str] = None) -> None:
         """Status write. Updates last_health_at but NOT last_frame_at —
         the latter is only bumped by push_frame() so `is_streaming`
         means 'a real JPEG arrived recently'."""
-        self._merge_health(camera_id, {
+        self._merge_health(self.r, camera_id, {
             "fps": round(fps, 2),
             "last_health_at": time.time(),
             "error": error,
         })
 
-    def _merge_health(self, camera_id: int, patch: dict) -> None:
+    @staticmethod
+    def _merge_health(client: redis.Redis | redis.client.Pipeline, camera_id: int, patch: dict) -> None:
         """Atomically merge frame and status fields written by separate callers."""
-        self.r.eval(
+        client.eval(
             _MERGE_HEALTH_LUA, 1, f"vg:health:{camera_id}",
             camera_id, json.dumps(patch), HEALTH_TTL_SECONDS,
         )
@@ -101,8 +100,7 @@ class FrameBuffer:
         annotated `vg:frame_overlay:{id}` frame when one is fresh —
         that's where the QueueDetector writes the numbered-box + flow-
         line overlay — falling back to the raw `vg:frame:{id}` the
-        streamer publishes. Inference reads should pass
-        prefer_overlay=False so they detect on pristine pixels."""
+        streamer publishes. Pass prefer_overlay=False for the raw frame."""
         if prefer_overlay:
             overlay = self.r.get(f"vg:frame_overlay:{camera_id}".encode())
             if overlay:
@@ -132,17 +130,22 @@ class FrameBuffer:
         raw = self.r.get(f"vg:health:{camera_id}")
         return json.loads(raw) if raw else None
 
-    def last_frame_timestamp(self, camera_id: int) -> float | None:
-        """Return a valid frame heartbeat for inference deduplication."""
+    def latest_inference_frame(self, camera_id: int) -> tuple[float, bytes] | None:
+        """Read the raw frame and its health timestamp in one Redis snapshot."""
+        jpeg, raw_health = self.r.mget([
+            f"vg:frame:{camera_id}", f"vg:health:{camera_id}",
+        ])
+        if not jpeg or not raw_health:
+            return None
         try:
-            health = self.health(camera_id)
+            health = json.loads(raw_health)
             value = health.get("last_frame_at") if isinstance(health, dict) else None
             if isinstance(value, bool):
                 return None
             timestamp = float(value)
         except (TypeError, ValueError, OverflowError):
             return None
-        return timestamp if 0 < timestamp <= time.time() else None
+        return (timestamp, jpeg) if 0 < timestamp <= time.time() else None
 
     def health_many(self, camera_ids: list[int]) -> dict[int, dict]:
         """Batched health() — one MGET instead of N round-trips. Cameras

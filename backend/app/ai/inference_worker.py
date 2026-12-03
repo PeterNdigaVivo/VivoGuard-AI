@@ -521,13 +521,12 @@ def run_for_camera(camera_id: int, *, max_seconds: int = 0,
             # Detect on pristine pixels — never read the overlay frame
             # the QueueDetector writes back, or YOLO would re-detect on
             # its own drawn boxes / labels.
-            jpeg = buffer.latest_jpeg(camera_id, prefer_overlay=False)
-            if not jpeg:
+            buffered = buffer.latest_inference_frame(camera_id)
+            if buffered is None:
                 time.sleep(poll_interval)
                 continue
-            ts = buffer.last_frame_timestamp(camera_id)
-            if ts is None or ts <= last_seen_ts:
-                # Only valid timestamps can advance the frame cursor.
+            ts, jpeg = buffered
+            if ts <= last_seen_ts:
                 time.sleep(poll_interval)
                 continue
             # Stream resumed after a long outage — reset the tracker so stale

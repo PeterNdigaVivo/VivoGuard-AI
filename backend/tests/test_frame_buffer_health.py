@@ -38,10 +38,15 @@ def test_frame_and_its_metadata_are_written_in_one_transaction(monkeypatch):
     assert pipeline.mock_calls == [
         call.set("vg:frame:7", jpeg, ex=19),
         call.set("vg:frame-meta:7", f"100.0:{sha256(jpeg).hexdigest()}", ex=19),
+        call.eval(
+            frame_buffer._MERGE_HEALTH_LUA, 1, "vg:health:7",
+            7, '{"last_frame_at": 100.0}', frame_buffer.HEALTH_TTL_SECONDS,
+        ),
         call.execute(),
     ]
     redis_client.publish.assert_called_once_with("vg:pub:frames:7", jpeg)
     redis_client.set.assert_not_called()
+    redis_client.eval.assert_not_called()
 
 
 @pytest.mark.parametrize(("jpeg", "timestamp", "metadata_present", "available"), [
@@ -75,12 +80,17 @@ def test_timestamped_read_requires_matching_frame_metadata(
 ])
 def test_inference_timestamp_rejects_invalid_health_and_recovers(monkeypatch, invalid):
     redis_client = Mock()
-    redis_client.get.side_effect = [invalid, b'{"last_frame_at":"98.5"}']
+    jpeg = b"synthetic raw JPEG"
+    redis_client.mget.side_effect = [
+        [jpeg, invalid], [jpeg, b'{"last_frame_at":"98.5"}'],
+    ]
     monkeypatch.setattr(frame_buffer, "time", SimpleNamespace(time=lambda: 100.0))
     buffer = frame_buffer.FrameBuffer(redis_client)
 
-    assert buffer.last_frame_timestamp(7) is None
-    assert buffer.last_frame_timestamp(7) == 98.5
+    assert buffer.latest_inference_frame(7) is None
+    assert buffer.latest_inference_frame(7) == (98.5, jpeg)
+    assert redis_client.mget.call_args_list == [call(["vg:frame:7", "vg:health:7"])] * 2
+    redis_client.get.assert_not_called()
 
 
 def test_health_many_skips_non_object_rows_and_keeps_camera_ids_aligned():
@@ -144,6 +154,7 @@ def test_status_update_preserves_frame_published_during_update(isolated_redis, m
     }
     assert writer.latest_jpeg(camera_id, prefer_overlay=False) == b"synthetic-jpeg"
     assert writer.latest_timestamped_jpeg(camera_id) == (100.0, b"synthetic-jpeg")
+    assert writer.latest_inference_frame(camera_id) == (100.0, b"synthetic-jpeg")
     assert 0 < isolated_redis.ttl(health_key) <= frame_buffer.HEALTH_TTL_SECONDS
 
 

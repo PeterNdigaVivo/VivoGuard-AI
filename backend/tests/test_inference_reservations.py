@@ -838,21 +838,20 @@ def test_worker_shutdown_releases_camera_lease_after_current_poll(
     )
 
     # A second poll is a regression. Fail promptly on the unpatched loop.
-    def poll_frame(_camera_id, *, prefer_overlay):
-        assert not prefer_overlay
+    def poll_frame(_keys):
         if getattr(state, shutdown_flag) is not None:
             raise AssertionError("read another frame after worker shutdown")
         assert redis.get(lock) == redis.get(heartbeat) == owner
         setattr(state, shutdown_flag, exit_code)
-        return jpeg
+        return [jpeg, json.dumps({"last_frame_at": frame_timestamp})]
 
     poll = MagicMock(side_effect=poll_frame)
-    timestamp = MagicMock(return_value=frame_timestamp)
+    frame_buffer = inference_worker.FrameBuffer(SimpleNamespace(mget=poll))
     image_open = MagicMock(side_effect=ValueError("synthetic invalid JPEG"))
     monkeypatch.setattr(inference_worker.Image, "open", image_open)
     monkeypatch.setattr(
         inference_worker, "FrameBuffer",
-        lambda: SimpleNamespace(latest_jpeg=poll, last_frame_timestamp=timestamp),
+        lambda: frame_buffer,
     )
 
     task = inference.run_camera_inference
@@ -862,8 +861,7 @@ def test_worker_shutdown_releases_camera_lease_after_current_poll(
     finally:
         task.pop_request()
 
-    poll.assert_called_once_with(camera_id, prefer_overlay=False)
-    assert timestamp.call_count == int(jpeg is not None)
+    poll.assert_called_once_with([f"vg:frame:{camera_id}", f"vg:health:{camera_id}"])
     assert image_open.call_count == int(frame_timestamp is not None)
     assert lock not in redis.values
     assert heartbeat not in redis.values
