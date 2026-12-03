@@ -19,6 +19,7 @@ from stdlib shutil.disk_usage + `du`.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -209,16 +210,26 @@ def _recording_coverage(redis_client, *, enabled: bool, now: float) -> dict:
     }
 
 
+def _finite_camera_metric(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def collect_system_health(db: Session) -> dict:
     """The full snapshot served by GET /system-health and rendered into
     the daily email. Pure read — no state changes anywhere. Sections
     that fail land in `collection_errors` with their default values and
     a full traceback in the api logs."""
     from app.models import AIModel, Alert, Camera, DetectionEvent, TrainingJob
-    from app.stream.frame_buffer import FrameBuffer
+    from app.stream.frame_buffer import FrameBuffer, current_frame_timestamp
+    from app.tasks.inference import HB_KEY_FMT, LOCK_KEY_FMT
 
     now_utc = datetime.now(timezone.utc)
-    now = time.time()
     today_start = (now_utc.astimezone(EAT)
                    .replace(hour=0, minute=0, second=0, microsecond=0)
                    .astimezone(timezone.utc))
@@ -255,23 +266,34 @@ def collect_system_health(db: Session) -> dict:
         cam_ids = [c.id for c in cams]
         fb = FrameBuffer()
         health = fb.health_many(cam_ids) if cam_ids else {}
-        hb_map: dict[int, float] = {}
-        if r is not None and cam_ids:
+        ai_ids = [camera.id for camera in cams if camera.ai_enabled]
+        ai_active = 0
+        if r is not None and ai_ids:
             try:
-                raws = r.mget([f"vg:inference-hb:{cid}" for cid in cam_ids])
-                hb_map = {cid: float(v) for cid, v in zip(cam_ids, raws) if v}
+                # The heartbeat stores the task owner. Read both keys together
+                # to avoid counting a stale claim or a queued reservation.
+                ownership = r.mget(
+                    [LOCK_KEY_FMT.format(camera_id=cid) for cid in ai_ids]
+                    + [HB_KEY_FMT.format(camera_id=cid) for cid in ai_ids]
+                )
+                count = len(ai_ids)
+                ai_active = sum(
+                    bool(owner) and owner == claim
+                    for owner, claim in zip(ownership[:count], ownership[count:])
+                )
             except Exception:
                 pass
-        streaming, offline = 0, []
-        for c in cams:
-            h = health.get(c.id) or {}
-            lf = h.get("last_frame_at")
-            if lf and (now - float(lf)) < 10 and (h.get("fps") or 0) > 0:
+        observed_at = time.time()
+        streaming = 0
+        offline = []
+        for camera in cams:
+            camera_health = health.get(camera.id, {})
+            last_frame = current_frame_timestamp(camera_health, now=observed_at)
+            fps = _finite_camera_metric(camera_health.get("fps"))
+            if last_frame is not None and observed_at - last_frame < 10 and fps is not None and fps > 0:
                 streaming += 1
             else:
-                offline.append(c.name or f"camera {c.id}")
-        ai_active = sum(1 for c in cams
-                        if c.ai_enabled and (now - hb_map.get(c.id, 0)) < 60)
+                offline.append(camera.name or f"camera {camera.id}")
         return {"total": len(cams), "streaming": streaming,
                 "offline": len(cams) - streaming,
                 "offline_names": offline[:25],

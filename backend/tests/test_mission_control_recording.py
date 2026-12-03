@@ -1,9 +1,12 @@
 import json
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from app.models import Camera
 from app.tasks.system_health_report import _friendly_health
+from app.utils import system_health
 from app.utils.system_health import _recording_coverage, overall_status
 
 
@@ -69,3 +72,54 @@ def test_disabled_recording_does_not_require_a_heartbeat():
     redis.get.assert_not_called()
     assert overall_status({"recording": coverage})[1] == "Healthy"
     assert ("ℹ️", "Recording disabled") in _friendly_health({"recording": coverage})[1]
+
+
+@pytest.mark.parametrize(("frame", "fps", "reservation", "claim"), [
+    ("bad-frame", 3, "task-two", "stale-owner"),
+    (NOW + 1, 3, None, "orphaned-owner"),
+    (NOW - 1, float("inf"), "pending-owner", None),
+    (NOW - 1, True, None, None),
+    (NOW - 1, "bad-fps", "", ""),
+    (NOW - 10, 3, "task-two", "stale-owner"),
+])
+def test_mission_control_keeps_valid_camera_counts_with_unusable_telemetry(
+    monkeypatch, frame, fps, reservation, claim,
+):
+    cameras = [
+        SimpleNamespace(id=1, name="Synthetic healthy", ai_enabled=True),
+        SimpleNamespace(id=2, name="Synthetic unavailable", ai_enabled=True),
+    ]
+    db = MagicMock()
+    other_query = db.query.return_value
+    camera_query = Mock()
+    camera_query.filter.return_value.all.return_value = cameras
+    db.query.side_effect = lambda model, *_: camera_query if model is Camera else other_query
+    other_query.filter.return_value.order_by.return_value.first.return_value = None
+    other_query.join.return_value.filter.return_value.scalar.return_value = 0
+
+    broker = Mock()
+    broker.mget.return_value = ["task-one", reservation, "task-one", claim]
+    broker.get.return_value = None
+    frames = Mock()
+    frames.health_many.return_value = {
+        1: {"last_frame_at": NOW - 2, "fps": 3},
+        2: {"last_frame_at": frame, "fps": fps},
+    }
+    monkeypatch.setattr("redis.from_url", lambda *args, **kwargs: broker)
+    monkeypatch.setattr("app.stream.frame_buffer.FrameBuffer", lambda: frames)
+    monkeypatch.setattr(system_health, "time", SimpleNamespace(time=lambda: NOW))
+    monkeypatch.setattr(system_health, "_containers", lambda _broker: [])
+    monkeypatch.setattr(system_health, "_du_gb", lambda _path: None)
+
+    snapshot = system_health.collect_system_health(db)
+
+    assert snapshot["cameras"] == {
+        "total": 2, "streaming": 1, "offline": 1,
+        "offline_names": ["Synthetic unavailable"], "ai_enabled_active": 1,
+    }
+    assert "cameras" not in snapshot["collection_errors"]
+    frames.health_many.assert_called_once_with([1, 2])
+    broker.mget.assert_called_once_with([
+        "vg:inference-lock:1", "vg:inference-lock:2",
+        "vg:inference-hb:1", "vg:inference-hb:2",
+    ])
