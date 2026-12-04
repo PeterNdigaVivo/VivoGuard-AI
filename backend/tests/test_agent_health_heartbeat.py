@@ -1,6 +1,7 @@
 import json
 import time
 from contextlib import nullcontext
+from datetime import datetime, timezone
 from unittest.mock import Mock
 
 import pytest
@@ -129,3 +130,65 @@ def test_pipeline_outage_checks_policy_before_commit(
         redis.set.assert_called_once_with(sent_key, "1")
     else:
         redis.set.assert_not_called()
+
+
+@pytest.mark.parametrize(("timestamp", "recovered"), [
+    (1_800_000_001, False),
+    ("Infinity", False),
+    ("NaN", False),
+    (True, False),
+    (0, False),
+    (1_799_999_400, True),
+    (1_800_000_000, True),
+])
+def test_pipeline_stall_rearms_only_on_verified_supervisor_time(monkeypatch, timestamp, recovered):
+    sent_key = "vg:inference_pipeline_alert:sent"
+    broker = Mock()
+    broker.get.side_effect = {
+        "vg:inference:health": json.dumps({"last_run_ts": timestamp, "cameras_total": 3}),
+        sent_key: "already-sent",
+    }.get
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = datetime.fromtimestamp(1_800_000_000, tz=timezone.utc)
+    monkeypatch.setattr(alerting, "datetime", clock)
+    monkeypatch.setattr(alerting, "_redis", lambda: broker)
+    create_alert = Mock()
+    send = Mock()
+    monkeypatch.setattr(alerting, "_create_info_alert", create_alert)
+    monkeypatch.setattr(alerting, "_send_whatsapp", send)
+
+    alerting.inference_pipeline_health_check.run()
+
+    if recovered:
+        broker.delete.assert_called_once_with(sent_key)
+    else:
+        broker.delete.assert_not_called()
+    create_alert.assert_not_called()
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("timestamp", [None, "NaN", -1])
+def test_pipeline_stall_reports_an_unknown_timestamp_without_inventing_an_age(monkeypatch, timestamp):
+    broker = Mock()
+    broker.get.side_effect = {
+        "vg:inference:health": json.dumps({"last_run_ts": timestamp, "cameras_total": 3}),
+    }.get
+    monkeypatch.setattr(alerting, "_redis", lambda: broker)
+    session = Mock()
+    session.query.return_value.filter.return_value.order_by.return_value.first.return_value = (1,)
+    monkeypatch.setattr("app.database.SessionLocal", lambda: nullcontext(session))
+    create_alert = Mock(return_value=Mock(extra={}))
+    monkeypatch.setattr(alerting, "_create_info_alert", create_alert)
+    monkeypatch.setattr(alerting, "_dashboard_recipients", lambda: [])
+    send = Mock()
+    monkeypatch.setattr(alerting, "_send_whatsapp", send)
+
+    alerting.inference_pipeline_health_check.run()
+
+    create_alert.assert_called_once()
+    extra = create_alert.call_args.kwargs["extra"]
+    assert extra["cameras_total"] == 3
+    assert extra["last_run_age_sec"] is None
+    assert "No valid supervisor check time is available" in extra["message"]
+    assert "min ago" not in extra["message"]
+    send.assert_not_called()
