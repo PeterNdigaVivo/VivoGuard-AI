@@ -56,7 +56,7 @@ from app.stream.frame_buffer import fresh_buffered_frame_camera_ids
 from app.tasks.celery_app import celery_app
 from app.utils.evidence_files import (
     RECORDING_WINDOW_ID, clip_event_time, encoded_video_duration_seconds, evidence_sha256,
-    resolve_alert_clip_path, resolve_recording_source,
+    opening_recording_store_id, recording_source_at, resolve_alert_clip_path, resolve_recording_source,
 )
 from app.utils.network import normalize_rtsp_transport
 
@@ -379,22 +379,6 @@ def _start_window(db, r, window_id: str, seconds: int, *, recovering: bool = Fal
     return started
 
 
-def _source_recording_at(event_timestamp):
-    """Exclude known unusable source rows before applying candidate limits."""
-    from app.models import RecordingClip
-
-    return and_(
-        RecordingClip.status.in_(("recording", "completed")),
-        RecordingClip.file_path.is_not(None),
-        RecordingClip.file_path != "",
-        # Older rows and sources with a transient stat failure have unknown
-        # size and still need the existing filesystem verification.
-        or_(RecordingClip.file_size_mb.is_(None), RecordingClip.file_size_mb > 0),
-        RecordingClip.started_at <= event_timestamp,
-        or_(RecordingClip.ended_at.is_(None), RecordingClip.ended_at >= event_timestamp),
-    )
-
-
 def _first_covering_recording(
     db, camera_ids: Collection[int], event_ts: datetime, *,
     require_recent_write: bool = False, store_id: int | None = None,
@@ -402,7 +386,7 @@ def _first_covering_recording(
     """Fetch sources in batches so unusable files cannot mask a later match."""
     from app.models import RecordingClip
 
-    filters = [RecordingClip.camera_id.in_(camera_ids), _source_recording_at(event_ts)]
+    filters = [RecordingClip.camera_id.in_(camera_ids), recording_source_at(event_ts)]
     if store_id is not None:
         filters.append(or_(RecordingClip.store_id == store_id, RecordingClip.store_id.is_(None)))
     candidates = (
@@ -425,10 +409,7 @@ def _opening_event_store_id(db, ev) -> int | None:
     from app.models import Camera
 
     store_id = db.query(Camera.store_id).filter(Camera.id == ev.camera_id).scalar()
-    declared_store_id = (ev.extra or {}).get("store_id")
-    if declared_store_id is not None and str(declared_store_id) != str(store_id):
-        return None
-    return store_id
+    return opening_recording_store_id(ev, store_id)
 
 
 def _entrance_clip_for(db, ev, ev_ts):
@@ -1310,7 +1291,7 @@ def _pending_alert_clip_rows(db, since: datetime, *, limit: int = 1000):
         .where(
             Alert.created_at >= since,
             DetectionEvent.detection_type != "camera_offline",
-            _source_recording_at(DetectionEvent.timestamp),
+            recording_source_at(DetectionEvent.timestamp),
             _missing_alert_clip_path(),
             ~_alert_clip_retention_expired(_alert_clip_retention_cutoff()),
         )

@@ -22,6 +22,7 @@ from app.database import get_db
 from app.deps import get_current_user, require_role
 from app.models import Alert, Camera, DetectionEvent, User, Zone
 from app.schemas.alert import AlertActionOut, AlertNoteIn, AlertOut
+from app.services.incident_foundations import alert_clip_source_missing
 from app.utils.evidence_files import alert_clip_file, alert_snapshot_file
 
 router = APIRouter(prefix="/alerts", tags=["alerts"])
@@ -1534,7 +1535,17 @@ def get_alert(alert_id: int, db: Session = Depends(get_db),
     cam = db.get(Camera, ev.camera_id) if ev.camera_id else None
     zone = db.get(Zone, ev.zone_id) if ev.zone_id else None
     store = db.get(_Store, cam.store_id) if (cam and cam.store_id) else None
-    return _to_alert_out(a, ev, cam, zone, store, verify_clip=True)
+    item = _to_alert_out(a, ev, cam, zone, store, verify_clip=True)
+    if (
+        item.clip_url is None
+        and item.camera_id is not None
+        and ev.detection_type != "camera_offline"
+        and not (ev.extra or {}).get("alert_clip_path")
+    ):
+        item.clip_source_missing = alert_clip_source_missing(
+            db, ev, camera_store_id=cam.store_id if cam else None,
+        )
+    return item
 
 
 @router.post("/{alert_id}/confirm", response_model=AlertActionOut)

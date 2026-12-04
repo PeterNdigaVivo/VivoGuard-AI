@@ -11,7 +11,7 @@ from app.database import Base
 from app.api.alerts import _to_alert_out, alert_clip, alerts_summary, get_alert, resolve_all
 from app.models import (
     Alert, AlertQualityControl, AlertReviewDecision, AssuranceCase, Camera,
-    DetectionEvent, RecordingClip, User,
+    DetectionEvent, RecordingClip, Store, User, Zone,
 )
 from app.operations.assurance import _alert_has_retrievable_evidence, create_alert_quality_cases
 from app.services.alert_feedback import record_verdict
@@ -249,6 +249,65 @@ def test_alert_review_requires_clip_timing_to_match_opening_observation(
     assert get_alert(alert.id, db=db, _u=None).clip_status == expected_status
     assert _alert_has_retrievable_evidence(alert, event) is available
     assert clip.read_bytes() == footage
+
+
+@pytest.mark.parametrize(("source", "missing"), [
+    ("none", True),
+    ("covering", False),
+    ("later", True),
+    ("empty", True),
+    ("pruned", True),
+])
+def test_alert_detail_identifies_missing_source_recording(db, source, missing):
+    camera = _camera(db)
+    alert, event = _alert(db, camera)
+    if source != "none":
+        db.add(RecordingClip(
+            camera_id=camera.id, window_id="synthetic-window",
+            file_path="clip.mp4" if source != "pruned" else None,
+            started_at=event.timestamp + timedelta(seconds=1 if source == "later" else -1),
+            file_size_mb=0 if source == "empty" else 1,
+            status="deleted" if source == "pruned" else "completed",
+        ))
+        db.flush()
+
+    detail = get_alert(alert.id, db=db, _u=None)
+
+    assert detail.clip_source_missing is missing
+    assert detail.clip_status == "pending"
+    assert _to_alert_out(alert, event, camera, None).clip_source_missing is None
+
+
+@pytest.mark.parametrize(("source_time", "wrong_store", "missing"), [
+    ("observed", False, False),
+    ("observed", True, True),
+    ("saved", False, True),
+])
+def test_alert_detail_uses_opening_observation_for_source_recording(db, source_time, wrong_store, missing):
+    store = Store(name="Synthetic Store", country="Kenya", timezone="Africa/Nairobi")
+    db.add(store)
+    db.flush()
+    camera = _camera(db)
+    entrance = _camera(db)
+    camera.store_id = entrance.store_id = store.id
+    db.add(Zone(
+        camera_id=entrance.id, name="Synthetic Door", polygon_coords_json=[],
+        detection_types_json=["entry_exit"],
+    ))
+    alert, event = _alert(db, camera)
+    observed = event.timestamp - timedelta(minutes=10)
+    event.detection_type = "shop_open_close"
+    event.extra = {"rule": "shop_opened_inferred", "opened_at_iso": observed.isoformat()}
+    source_at = observed if source_time == "observed" else event.timestamp
+    db.add(RecordingClip(
+        camera_id=entrance.id, store_id=store.id + int(wrong_store),
+        window_id="synthetic-window", file_path="clip.mp4",
+        started_at=source_at - timedelta(minutes=1), ended_at=source_at + timedelta(minutes=1),
+        file_size_mb=1, status="completed",
+    ))
+    db.flush()
+
+    assert get_alert(alert.id, db=db, _u=None).clip_source_missing is missing
 
 
 def test_operational_summary_separates_quarantined_evidence(db):

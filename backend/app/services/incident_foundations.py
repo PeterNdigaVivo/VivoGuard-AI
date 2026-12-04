@@ -15,6 +15,7 @@ from app.models.incident import (
     DeliveryOutbox, EvidenceManifest, Incident, IncidentMember,
     IncidentTransition,
 )
+from app.utils.evidence_files import clip_event_time, opening_recording_store_id, recording_source_at
 
 
 VALID_EVALUATION_TRANSITIONS = {
@@ -86,6 +87,28 @@ def entrance_camera_ids(db: Session, store_id: int) -> set[int]:
         .all()
     )
     return {camera_id for camera_id, tags in zones if "entry_exit" in (tags or [])}
+
+
+def alert_clip_source_missing(
+    db: Session, event: DetectionEvent, *, camera_store_id: int | None,
+) -> bool | None:
+    """Check candidate recording rows for a clip anchored to this event."""
+    event_at = clip_event_time(event)
+    if event_at is None:
+        return None
+    candidates = db.query(RecordingClip.id).filter(recording_source_at(event_at))
+    if candidates.filter(RecordingClip.camera_id == event.camera_id).first() is not None:
+        return False
+    if event.detection_type == "shop_open_close":
+        store_id = opening_recording_store_id(event, camera_store_id)
+        if store_id is not None:
+            entrances = entrance_camera_ids(db, store_id)
+            if entrances and event.camera_id not in entrances:
+                return candidates.filter(
+                    RecordingClip.camera_id.in_(entrances),
+                    or_(RecordingClip.store_id == store_id, RecordingClip.store_id.is_(None)),
+                ).first() is None
+    return True
 
 
 def clip_eligibility(

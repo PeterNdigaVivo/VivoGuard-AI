@@ -49,6 +49,7 @@ export interface Alert {
   // the snapshot thumbnail/filmstrip).
   clip_url: string | null
   clip_status: 'ready' | 'pending' | 'unavailable'
+  clip_source_missing?: boolean | null
   // VLM scene description (Sprint 2.1). NULL until the async analysis
   // task writes it, or when VLM is disabled / type ineligible.
   vlm_scene: string | null

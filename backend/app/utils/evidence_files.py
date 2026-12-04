@@ -10,6 +10,8 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import TYPE_CHECKING
 
+from sqlalchemy import and_, or_
+
 if TYPE_CHECKING:
     from app.models import DetectionEvent
 
@@ -95,6 +97,30 @@ def clip_event_time(event: DetectionEvent) -> datetime | None:
         return saved_at
     observed = _parse_aware_timestamp(opened_at)
     return observed if observed is not None and observed <= saved_at else None
+
+
+def recording_source_at(event_timestamp):
+    """Exclude known unusable source rows before applying candidate limits."""
+    from app.models import RecordingClip
+
+    return and_(
+        RecordingClip.status.in_(("recording", "completed")),
+        RecordingClip.file_path.is_not(None),
+        RecordingClip.file_path != "",
+        # Older rows and sources with a transient stat failure have unknown
+        # size and still need the existing filesystem verification.
+        or_(RecordingClip.file_size_mb.is_(None), RecordingClip.file_size_mb > 0),
+        RecordingClip.started_at <= event_timestamp,
+        or_(RecordingClip.ended_at.is_(None), RecordingClip.ended_at >= event_timestamp),
+    )
+
+
+def opening_recording_store_id(event: DetectionEvent, camera_store_id: int | None) -> int | None:
+    """Use the camera's store when it agrees with any declared opening store."""
+    declared_store_id = (event.extra or {}).get("store_id")
+    if declared_store_id is not None and str(declared_store_id) != str(camera_store_id):
+        return None
+    return camera_store_id
 
 
 def alert_clip_file(

@@ -68,14 +68,17 @@ function useEvidenceBlob(url: string | null, enabled = true) {
 // pending. This keeps background traffic bounded and makes incident evidence
 // appear without requiring the operator to reload the whole page.
 function useLatestClipMetadata(alertId: number, initialUrl: string | null,
-                               initialStatus: Alert['clip_status'], enabled: boolean) {
+                               initialStatus: Alert['clip_status'],
+                               initialSourceMissing: Alert['clip_source_missing'], enabled: boolean) {
   const [url, setUrl] = useState(initialUrl)
   const [status, setStatus] = useState(initialStatus)
+  const [sourceMissing, setSourceMissing] = useState(initialSourceMissing)
 
   useEffect(() => {
     setUrl(initialUrl)
     setStatus(initialStatus)
-  }, [alertId, initialUrl, initialStatus])
+    setSourceMissing(initialSourceMissing)
+  }, [alertId, initialUrl, initialStatus, initialSourceMissing])
 
   useEffect(() => {
     if (!enabled) return
@@ -90,6 +93,7 @@ function useLatestClipMetadata(alertId: number, initialUrl: string | null,
         if (cancelled) return
         setUrl(latest.clip_url)
         setStatus(latest.clip_status)
+        setSourceMissing(latest.clip_source_missing)
         // The API changes pending to unavailable after three minutes. The
         // additional attempt bound prevents an unexpected backend response
         // from leaving an unbounded browser poll behind.
@@ -111,7 +115,7 @@ function useLatestClipMetadata(alertId: number, initialUrl: string | null,
     }
   }, [alertId, enabled])
 
-  return { url, status }
+  return { url, status, sourceMissing }
 }
 
 
@@ -450,8 +454,8 @@ export function AlertCard({ alert: incoming, groupCount, groupLast, groupUnresol
   }
 
   const { src: snapUrl, failed: snapAuthFailed } = useEvidenceBlob(alert.snapshot_url)
-  const { url: latestClipUrl, status: latestClipStatus } = useLatestClipMetadata(
-    alert.id, alert.clip_url, alert.clip_status, clipModal,
+  const { url: latestClipUrl, status: latestClipStatus, sourceMissing } = useLatestClipMetadata(
+    alert.id, alert.clip_url, alert.clip_status, alert.clip_source_missing, clipModal,
   )
   // Lazily loads the authenticated clip blob only while the modal is open.
   const { src: clipSrc, loading: clipLoading, failed: clipFailed } =
@@ -786,10 +790,11 @@ export function AlertCard({ alert: incoming, groupCount, groupLast, groupUnresol
               </>
             ) : latestClipStatus === 'pending' ? (
               <>
-                <div className="text-lg font-semibold mb-2">Clip is being prepared</div>
-                <div className="text-sm text-slate-600 mb-4">
-                  The recorder is collecting the post-event footage and extracting the
-                  incident clip. This normally completes within two minutes.
+                <div className="text-lg font-semibold mb-2">
+                  {sourceMissing ? 'No source recording found' : 'Checking for incident footage'}
+                </div>
+                <div role="status" className="text-sm text-slate-600 mb-4">
+                  This view checks for a clip automatically.
                 </div>
                 <div className="flex justify-end gap-2">
                   <button onClick={() => { setClipModal(false); onChanged?.() }}
@@ -806,6 +811,7 @@ export function AlertCard({ alert: incoming, groupCount, groupLast, groupUnresol
                     : 'Clip unavailable'}
                 </div>
                 <div className="text-sm text-slate-600 mb-4">
+                  {sourceMissing && <p className="mb-1">No source recording was found for this event.</p>}
                   {(alert.snapshot_count ?? 0) > 0
                     ? `You can still review ${alert.snapshot_count} incident `
                       + `snapshot${alert.snapshot_count === 1 ? '' : 's'}.`

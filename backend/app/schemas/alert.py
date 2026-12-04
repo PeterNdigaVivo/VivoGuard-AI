@@ -83,6 +83,8 @@ class AlertOut(BaseModel):
     # ``pending`` prevents the normal recorder post-buffer/extraction delay
     # from being presented to operators as a permanent evidence failure.
     clip_status: str = "unavailable"  # ready | pending | unavailable
+    # Detail only when a camera alert has no published clip reference.
+    clip_source_missing: bool | None = None
 
     # VLM scene description (Sprint 2.1) — written async into
     # DetectionEvent.extra["vlm_scene"]. NULL until the analysis task
