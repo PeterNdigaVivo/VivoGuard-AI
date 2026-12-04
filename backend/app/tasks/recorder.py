@@ -37,6 +37,7 @@ import signal
 import subprocess
 import threading
 import time
+from collections import Counter
 from collections.abc import Collection, Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
@@ -122,6 +123,13 @@ def _tracking_ttl(seconds: int) -> int:
     from the requested runtime preserves ownership until normal cleanup.
     """
     return max(60, int(seconds)) + _TRACKING_TTL_GRACE_SECONDS
+
+
+def _recording_tracking_payload(pid: int, window_id: str, path: str, started_at: datetime) -> str:
+    return json.dumps({
+        "pid": pid, "window_id": window_id, "path": path,
+        "started_at": _as_utc(started_at).timestamp(),
+    })
 
 
 def _redis():
@@ -322,10 +330,7 @@ def _start_camera(db, r, cam, window_id: str, seconds: int) -> bool:
         log.warning("recorder: ffmpeg spawn failed cam=%s (%s)", cam.id, type(e).__name__)
         _record_failure_reason(r, cam.id, "ffmpeg_spawn_failed")
         return False
-    tracking = json.dumps({
-        "pid": proc.pid, "window_id": window_id, "path": str(out_path),
-        "started_at": started_at.timestamp(),
-    })
+    tracking = _recording_tracking_payload(proc.pid, window_id, str(out_path), started_at)
     try:
         registered = r.set(
             _PID_KEY_FMT.format(cam=cam.id), tracking, ex=_tracking_ttl(seconds),
@@ -952,7 +957,7 @@ def _live_recording_outputs(db, window_id: str, camera_ids: set[int], live_paths
     from app.models import RecordingClip
 
     return (
-        db.query(RecordingClip.camera_id, RecordingClip.file_path)
+        db.query(RecordingClip)
         .filter(RecordingClip.window_id == window_id,
                 RecordingClip.status == "recording",
                 RecordingClip.camera_id.in_(camera_ids),
@@ -973,9 +978,35 @@ def _current_window_writing_camera_ids(
     if camera_ids is None:
         camera_ids = {int(camera.id) for camera in _key_cameras(db)}
     return {
-        camera_id for camera_id, path in _live_recording_outputs(db, window_id, camera_ids, live_paths)
-        if _recording_output_has_data(path)
+        attempt.camera_id
+        for attempt in _live_recording_outputs(db, window_id, camera_ids, live_paths)
+        if _recording_output_has_data(attempt.file_path)
     }
+
+
+def _restore_recording_tracking(r, attempts, outputs: dict[int, str], seconds: int) -> None:
+    """Restore missing bookkeeping for a uniquely owned live recording attempt."""
+    camera_counts = Counter(attempt.camera_id for attempt in attempts)
+    path_counts = Counter(outputs.values())
+    pid_by_path = {path: pid for pid, path in outputs.items() if path_counts[path] == 1}
+    for attempt in attempts:
+        pid = pid_by_path.get(attempt.file_path)
+        if pid is None or camera_counts[attempt.camera_id] != 1 or attempt.ended_at is not None:
+            continue
+        if resolve_recording_source(attempt, recordings_dir=settings.recordings_dir) is None:
+            continue
+        if not _pid_is_ffmpeg(pid, output_path=attempt.file_path):
+            continue
+        tracking = _recording_tracking_payload(
+            pid, attempt.window_id, attempt.file_path, attempt.started_at,
+        )
+        try:
+            r.set(
+                _PID_KEY_FMT.format(cam=attempt.camera_id), tracking,
+                nx=True, ex=_tracking_ttl(seconds),
+            )
+        except Exception:
+            log.warning("recorder: could not restore tracking cam=%s", attempt.camera_id)
 
 
 def _repair_missing_recordings(
@@ -986,12 +1017,13 @@ def _repair_missing_recordings(
     active_ids, live_ids, starting_ids, dead_paths = _recording_coverage_ids(r, window_id, set(cameras))
     repair_ids = set(cameras) - active_ids - starting_ids
     untracked_ids = repair_ids - live_ids
-    live_paths = set(_owned_recorder_outputs().values()) if untracked_ids or dead_paths else set()
+    outputs = _owned_recorder_outputs() if untracked_ids or dead_paths else {}
+    live_paths = set(outputs.values())
     if untracked_ids and live_paths:
-        # Redis may lose individual PID keys while their processes keep writing.
-        # Use exact output paths from current-window rows before starting a replacement.
+        # Let the usual per-camera checks handle a recovered attempt on the next tick.
         untracked_writers = _live_recording_outputs(db, window_id, untracked_ids, live_paths)
-        repair_ids.difference_update(camera_id for camera_id, _ in untracked_writers)
+        repair_ids.difference_update(attempt.camera_id for attempt in untracked_writers)
+        _restore_recording_tracking(r, untracked_writers, outputs, seconds)
     _close_dead_recording_attempts(db, window_id, dead_paths - live_paths)
 
     repaired = 0

@@ -879,6 +879,96 @@ def test_repair_preserves_live_output_with_missing_pid_tracking(monkeypatch, tmp
         assert [call.args[2].id for call in started.call_args_list] == [3, 2]
 
 
+@pytest.mark.parametrize(
+    "state",
+    ["unique", "resumed", "duplicate_process", "duplicate_attempt", "new_tracking", "wrong_source"],
+)
+def test_repair_restores_missing_tracking_for_one_owned_attempt(monkeypatch, tmp_path, state):
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)
+    window_id = "20260821_0700"
+    root = tmp_path / "clips" / window_id
+    source = root / ("9" if state == "wrong_source" else "3") / "2.mp4"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(_mp4_box(b"mdat", b"sample"))
+    started_at = datetime.now(timezone.utc) - timedelta(minutes=10)
+    stale = started_at.timestamp()
+    os.utime(source, (stale, stale))
+    broker = _RepairRedis()
+    broker.values.clear()
+    key = "vg:recording:pid:2"
+    concurrent_tracking = json.dumps({"pid": 404, "path": "/new.mp4"})
+
+    def track_once(key, value, **kwargs):
+        if key.startswith("vg:recording:pid:"):
+            assert kwargs == {"nx": True, "ex": _tracking_ttl(600)}
+            if state == "new_tracking":
+                broker.values[key] = concurrent_tracking
+            if key in broker.values:
+                return False
+        return _RepairRedis.set(broker, key, value, **kwargs)
+
+    monkeypatch.setattr(broker, "set", track_once)
+    owned = {202: str(source)}
+    if state == "duplicate_process":
+        owned[203] = str(source)
+
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
+    monkeypatch.setattr(recorder, "_key_cameras", lambda _db: [SimpleNamespace(id=2)])
+    monkeypatch.setattr(recorder, "_owned_recorder_outputs", lambda: owned.copy())
+    monkeypatch.setattr(
+        recorder, "_pid_is_ffmpeg", lambda pid, *, output_path: owned.get(pid) == output_path,
+    )
+    kill = Mock(side_effect=lambda pid, _sig: owned.pop(pid))
+    monkeypatch.setattr(recorder.os, "kill", kill)
+    monkeypatch.setattr(recorder.time, "sleep", lambda _seconds: None)
+    launch = Mock(return_value=True)
+    monkeypatch.setattr(recorder, "_start_camera", launch)
+
+    with session() as db:
+        clip = RecordingClip(
+            camera_id=2, store_id=3, window_id=window_id, file_path=str(source),
+            started_at=started_at, status="recording",
+        )
+        db.add(clip)
+        if state == "duplicate_attempt":
+            extra = source.with_name("2_second.mp4")
+            extra.write_bytes(_mp4_box(b"mdat", b"other"))
+            owned[203] = str(extra)
+            db.add(RecordingClip(
+                camera_id=2, store_id=3, window_id=window_id, file_path=str(extra),
+                started_at=started_at, status="recording",
+            ))
+        db.commit()
+
+        assert _repair_missing_recordings(db, broker, window_id, 600) == 0
+        kill.assert_not_called()
+        launch.assert_not_called()
+        assert clip.status == "recording"
+
+        if state in ("unique", "resumed"):
+            assert json.loads(broker.get(key)) == {
+                "pid": 202, "window_id": window_id, "path": str(source),
+                "started_at": started_at.timestamp(),
+            }
+            if state == "resumed":
+                source.write_bytes(_mp4_box(b"mdat", b"fresh"))
+                assert _repair_missing_recordings(db, broker, window_id, 600) == 0
+                kill.assert_not_called()
+                launch.assert_not_called()
+                assert clip.status == "recording"
+            else:
+                assert _repair_missing_recordings(db, broker, window_id, 600) == 1
+                kill.assert_called_once_with(202, signal.SIGTERM)
+                launch.assert_called_once()
+                assert clip.status == "completed"
+        elif state == "new_tracking":
+            assert broker.get(key) == concurrent_tracking
+        else:
+            assert broker.get(key) is None
+
+
 def test_repairs_only_missing_live_recorders_with_retry_bound(monkeypatch) -> None:
     cameras = [
         SimpleNamespace(id=camera_id, store_id=1) for camera_id in range(1, 4)
