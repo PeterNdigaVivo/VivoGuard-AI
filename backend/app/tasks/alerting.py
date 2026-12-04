@@ -38,6 +38,10 @@ QUEUE_DEDUP_TTL_SECONDS = 600   # one WhatsApp per zone per 10 min
 # Camera-health thresholds.
 CAMERA_OFFLINE_THRESHOLD_SECONDS = 5 * 60      # > 5 min
 CAMERA_HEALTH_STATE_TTL_SECONDS = 24 * 3600
+# The camera-health task polls every minute. Allow scheduling jitter while
+# requiring timestamps far enough apart that a short burst cannot re-arm it.
+CAMERA_RECOVERY_MIN_FRAME_GAP_SECONDS = 30
+CAMERA_RECOVERY_WINDOW_SECONDS = 120
 _CLEAR_CAMERA_OUTAGE_LUA = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
     return redis.call('DEL', KEYS[1], KEYS[2])
@@ -544,6 +548,20 @@ def prune_checkout_snapshots() -> None:
 
 # ---- Camera health ----------------------------------------------------
 
+def _camera_recovery_first_frame(r, key: str, frame_at: float, observed_at: float) -> float | None:
+    """Return the earlier frame once two recent frames confirm recovery."""
+    if observed_at - frame_at > CAMERA_RECOVERY_WINDOW_SECONDS:
+        return None
+    raw = r.get(key)
+    first_frame_at = current_frame_timestamp({"last_frame_at": raw}, now=observed_at)
+    if first_frame_at is None or observed_at - first_frame_at > CAMERA_RECOVERY_WINDOW_SECONDS:
+        r.set(key, str(frame_at), ex=CAMERA_RECOVERY_WINDOW_SECONDS, nx=raw is None)
+        return None
+    if frame_at - first_frame_at >= CAMERA_RECOVERY_MIN_FRAME_GAP_SECONDS:
+        return first_frame_at
+    return None
+
+
 @celery_app.task(name="alerting.camera_health_check", ignore_result=True)
 def camera_health_check() -> None:
     """Create one dashboard alert for a sustained in-hours feed outage."""
@@ -584,10 +602,20 @@ def camera_health_check() -> None:
                 continue
 
             episode_at = current_frame_timestamp({"last_frame_at": episode}, now=observed_at)
+            recovery_key = f"vg:cam_offline:recovery:{camera.id}:{episode}"
+            first_recovery_frame_at = None
             if fresh:
-                if episode_at is not None and frame_at <= episode_at:
-                    continue
+                if episode_at is not None:
+                    if frame_at <= episode_at:
+                        r.delete(recovery_key)
+                        continue
+                    first_recovery_frame_at = _camera_recovery_first_frame(
+                        r, recovery_key, frame_at, observed_at,
+                    )
+                    if first_recovery_frame_at is None:
+                        continue
             else:
+                r.delete(recovery_key)
                 r.expire(start_key, CAMERA_HEALTH_STATE_TTL_SECONDS)
                 if r.get(sent_key) == episode:
                     continue
@@ -609,8 +637,15 @@ def camera_health_check() -> None:
                          DetectionEvent.extra["outage_started_at"].as_string() == episode,
                      ).first())
             if fresh:
-                if event is not None and episode_at is not None and "recovery_frame_at" not in (event.extra or {}):
-                    event.extra = {**(event.extra or {}), "recovery_frame_at": frame_at}
+                if (
+                    event is not None and first_recovery_frame_at is not None
+                    and "recovery_frame_at" not in (event.extra or {})
+                ):
+                    event.extra = {
+                        **(event.extra or {}),
+                        "recovery_first_frame_at": first_recovery_frame_at,
+                        "recovery_frame_at": frame_at,
+                    }
             elif event is None:
                 detail = "No recent frame observed."
                 if frame_at is not None:

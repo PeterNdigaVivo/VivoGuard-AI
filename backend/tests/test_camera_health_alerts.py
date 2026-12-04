@@ -54,8 +54,10 @@ def monitoring(monkeypatch):
         stale_sent = f"vg:cam_offline:sent:{stale_id}"
         stale_start = f"vg:cam_offline:start:{stale_id}"
         episode = str(int((NOW - timedelta(minutes=1)).timestamp()))
+        fresh_episode = str(int((NOW - timedelta(minutes=6)).timestamp()))
         states = {
-            fresh_start: str(int((NOW - timedelta(minutes=6)).timestamp())),
+            fresh_start: fresh_episode,
+            f"vg:cam_offline:recovery:{fresh_id}:{fresh_episode}": str((NOW - timedelta(seconds=90)).timestamp()),
             fresh_sent: "1",
             stale_start: episode,
             stale_sent: "1",
@@ -76,7 +78,7 @@ def monitoring(monkeypatch):
         send = Mock(return_value=1)
         monkeypatch.setattr(alerting, "_send_whatsapp", send)
         read_health = Mock(return_value={
-            fresh_id: {"last_frame_at": (NOW - timedelta(minutes=5)).timestamp()},
+            fresh_id: {"last_frame_at": (NOW - timedelta(seconds=30)).timestamp()},
             stale_id: {"last_frame_at": (NOW - timedelta(minutes=6)).timestamp()},
         })
         monkeypatch.setattr(FrameBuffer, "health_many", read_health)
@@ -86,6 +88,19 @@ def monitoring(monkeypatch):
             fresh_start=fresh_start, fresh_sent=fresh_sent, stale_sent=stale_sent,
             stale_start=stale_start, episode=episode, clock=clock,
         )
+
+
+def _set_camera_frame(monitoring, when, *, frame_at=None):
+    monitoring.clock.now = when
+    monitoring.read_health.return_value[monitoring.stale_id] = {
+        "last_frame_at": (when if frame_at is None else frame_at).timestamp(),
+    }
+
+
+def _prepare_camera_recovery(monitoring):
+    _set_camera_frame(monitoring, NOW)
+    alerting.camera_health_check.run()
+    _set_camera_frame(monitoring, NOW + timedelta(minutes=1))
 
 
 def test_camera_outage_notice_uses_live_frames_and_preserves_dedup(monitoring):
@@ -124,7 +139,7 @@ def test_camera_outage_retry_and_recovery_do_not_duplicate_or_resolve_alerts(mon
     assert monitoring.db.query(Alert).count() == 1
     assert monitoring.states[monitoring.stale_sent] == monitoring.episode
 
-    monitoring.read_health.return_value[monitoring.stale_id] = {"last_frame_at": NOW.timestamp()}
+    _prepare_camera_recovery(monitoring)
     alerting.camera_health_check.run()
     assert monitoring.stale_start not in monitoring.states
     assert monitoring.stale_sent not in monitoring.states
@@ -132,9 +147,10 @@ def test_camera_outage_retry_and_recovery_do_not_duplicate_or_resolve_alerts(mon
     event = monitoring.db.query(DetectionEvent).one()
     assert alert.status == "new"
     assert alert.resolved_at is None
-    assert event.extra["recovery_frame_at"] == NOW.timestamp()
+    assert event.extra["recovery_first_frame_at"] == NOW.timestamp()
+    assert event.extra["recovery_frame_at"] == (NOW + timedelta(minutes=1)).timestamp()
     detail = get_alert(alert.id, db=monitoring.db, _u=None)
-    assert "fresh frame at 11:00 UTC" in detail.body
+    assert "fresh frame at 11:01 UTC" in detail.body
 
     monitoring.clock.now = NOW + timedelta(minutes=10)
     monitoring.read_health.return_value[monitoring.fresh_id] = {
@@ -165,7 +181,7 @@ def test_camera_recovery_requires_a_frame_after_the_outage_started(monitoring):
 
 def test_camera_recovery_commit_failure_keeps_the_outage_pending(monitoring, monkeypatch):
     alerting.camera_health_check.run()
-    monitoring.read_health.return_value[monitoring.stale_id] = {"last_frame_at": NOW.timestamp()}
+    _prepare_camera_recovery(monitoring)
     real_commit = monitoring.db.commit
     monkeypatch.setattr(monitoring.db, "commit", Mock(side_effect=RuntimeError("synthetic recovery failure")))
 
@@ -180,14 +196,16 @@ def test_camera_recovery_commit_failure_keeps_the_outage_pending(monitoring, mon
     monkeypatch.setattr(monitoring.db, "commit", real_commit)
     alerting.camera_health_check.run()
     assert monitoring.stale_start not in monitoring.states
-    assert monitoring.db.query(DetectionEvent).one().extra["recovery_frame_at"] == NOW.timestamp()
+    assert monitoring.db.query(DetectionEvent).one().extra["recovery_frame_at"] == (
+        NOW + timedelta(minutes=1)
+    ).timestamp()
 
 
 def test_camera_recovery_preserves_a_newer_outage_marker(monitoring):
     alerting.camera_health_check.run()
-    monitoring.read_health.return_value[monitoring.stale_id] = {"last_frame_at": NOW.timestamp()}
+    _prepare_camera_recovery(monitoring)
     compare_and_clear = monitoring.broker.eval.side_effect
-    newer_episode = str(int(NOW.timestamp()) + 1)
+    newer_episode = str(int(monitoring.clock.now.timestamp()) + 1)
 
     def clear_after_new_episode(script, key_count, start, sent, expected):
         monitoring.states[start] = newer_episode
@@ -199,7 +217,37 @@ def test_camera_recovery_preserves_a_newer_outage_marker(monitoring):
 
     assert monitoring.states[monitoring.stale_start] == newer_episode
     assert monitoring.states[monitoring.stale_sent] == newer_episode
-    assert monitoring.db.query(DetectionEvent).one().extra["recovery_frame_at"] == NOW.timestamp()
+    assert monitoring.db.query(DetectionEvent).one().extra["recovery_frame_at"] == (
+        NOW + timedelta(minutes=1)
+    ).timestamp()
+
+
+@pytest.mark.parametrize("sample", ["same_frame", "short_burst", "expired", "interrupted"])
+def test_camera_recovery_stays_pending_until_frames_are_sustained(monitoring, sample):
+    alerting.camera_health_check.run()
+    _set_camera_frame(monitoring, NOW)
+    alerting.camera_health_check.run()
+
+    first_event = monitoring.db.query(DetectionEvent).one()
+    assert monitoring.states[monitoring.stale_start] == monitoring.episode
+    assert "recovery_frame_at" not in first_event.extra
+
+    if sample == "same_frame":
+        _set_camera_frame(monitoring, NOW + timedelta(minutes=1), frame_at=NOW)
+    elif sample == "short_burst":
+        _set_camera_frame(monitoring, NOW + timedelta(minutes=1), frame_at=NOW + timedelta(seconds=15))
+    elif sample == "expired":
+        _set_camera_frame(monitoring, NOW + timedelta(seconds=121))
+    else:
+        monitoring.clock.now = NOW + timedelta(seconds=30)
+        monitoring.read_health.return_value.pop(monitoring.stale_id)
+        alerting.camera_health_check.run()
+        _set_camera_frame(monitoring, NOW + timedelta(minutes=1))
+    alerting.camera_health_check.run()
+
+    assert monitoring.states[monitoring.stale_start] == monitoring.episode
+    assert monitoring.db.query(Alert).count() == 1
+    assert "recovery_frame_at" not in first_event.extra
 
 
 def test_camera_outage_commit_failure_leaves_notice_pending(monitoring, monkeypatch):
