@@ -168,6 +168,46 @@ def test_failed_tcp_preflight_is_visible_in_camera_health(monkeypatch) -> None:
     }]
 
 
+@pytest.mark.parametrize(("snapshot_url", "expected_endpoint"), [
+    ("http://snapshot.invalid/capture", ("snapshot.invalid", 80)),
+    ("https://snapshot.invalid/capture", ("snapshot.invalid", 443)),
+    ("https://snapshot.invalid:8443/capture", ("snapshot.invalid", 8443)),
+    ("http://[2001:db8::10]/capture", ("2001:db8::10", 80)),
+    ("http://snapshot.invalid:0/capture", None),
+    ("rtsp://snapshot.invalid:554/capture", None),
+    ("/capture", None),
+    ("", None),
+])
+def test_snapshot_preflight_uses_the_url_that_the_worker_polls(
+    monkeypatch, snapshot_url, expected_endpoint,
+):
+    spec = streamer_main.CameraSpec(
+        camera_id=7, rtsp_url="rtsp://other.invalid:554/stream",
+        transport="http_snapshot", snapshot_url=snapshot_url,
+    )
+    attempts = []
+    health = _HealthBuffer()
+
+    async def probe(host, port, _timeout):
+        attempts.append((host, port))
+        return (host, port) == expected_endpoint
+
+    monkeypatch.setattr(streamer_main, "_tcp_open", probe)
+    monkeypatch.setattr(streamer_main, "_health_buffer", health)
+    monkeypatch.setattr(streamer_main, "_reachable_cache", {})
+
+    eligible = streamer_main._filter_reachable([spec])
+
+    if expected_endpoint is None:
+        assert eligible == []
+        assert attempts == []
+        assert "invalid stream endpoint" in health.updates[0]["error"]
+    else:
+        assert eligible == [spec]
+        assert attempts == [expected_endpoint]
+        assert health.updates == []
+
+
 def test_reachability_cache_retries_failures_before_healthy_endpoints(
     monkeypatch,
 ) -> None:

@@ -418,23 +418,21 @@ def desired_specs() -> list[CameraSpec]:
 
 
 def _spec_probe_endpoint(spec: CameraSpec) -> tuple[str, int] | None:
-    """Pick (host, port) to TCP-probe for a CameraSpec.
-
-    For RTSP-transport cameras we probe the RTSP socket the worker
-    will open. For http_snapshot cameras we probe the HTTP port that
-    the worker will poll. snapshot_url's host/port are parsed when
-    available; otherwise we fall back to the rtsp_url's netloc.
-    """
+    """Probe the socket used by the configured stream transport."""
     from urllib.parse import urlsplit
     try:
-        if spec.transport == "http_snapshot" and spec.snapshot_url:
-            u = urlsplit(spec.snapshot_url)
-            if u.hostname and u.port:
-                return (u.hostname, u.port)
-        if spec.rtsp_url:
-            u = urlsplit(spec.rtsp_url)
-            if u.hostname and u.port:
-                return (u.hostname, u.port)
+        if spec.transport == "http_snapshot":
+            snapshot = urlsplit(spec.snapshot_url)
+            default_port = {"http": 80, "https": 443}.get(snapshot.scheme)
+            if snapshot.hostname is None or default_port is None:
+                return None
+            explicit_port = snapshot.port
+            port = default_port if explicit_port is None else explicit_port
+            return (snapshot.hostname, port) if port else None
+
+        rtsp = urlsplit(spec.rtsp_url)
+        if rtsp.hostname and rtsp.port:
+            return (rtsp.hostname, rtsp.port)
     except ValueError:
         # An invalid URL or port belongs to this camera's preflight only.
         return None
