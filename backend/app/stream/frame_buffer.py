@@ -157,21 +157,26 @@ class FrameBuffer:
         return (timestamp, jpeg) if timestamp is not None else None
 
     def health_many(self, camera_ids: list[int]) -> dict[int, dict]:
-        """Batched health() — one MGET instead of N round-trips. Cameras
-        without a valid JSON object are absent from the returned map."""
+        """Return valid camera health objects in one batch."""
+        return {
+            cid: health for cid, health in self.health_samples(camera_ids).items()
+            if health is not None
+        }
+
+    def health_samples(self, camera_ids: list[int]) -> dict[int, dict | None]:
+        """Read camera health in one batch, preserving invalid records as None."""
         if not camera_ids:
             return {}
         raws = self.r.mget([f"vg:health:{cid}" for cid in camera_ids])
-        out: dict[int, dict] = {}
+        out: dict[int, dict | None] = {}
         for cid, raw in zip(camera_ids, raws):
-            if not raw:
+            if raw is None:
                 continue
             try:
                 health = json.loads(raw)
             except (ValueError, TypeError):
-                continue
-            if isinstance(health, dict):
-                out[cid] = health
+                health = None
+            out[cid] = health if isinstance(health, dict) else None
         return out
 
     def subscribe(self, camera_id: int):

@@ -583,16 +583,30 @@ def camera_health_check() -> None:
         if not cameras:
             return
         try:
-            health = FrameBuffer(r).health_many([camera.id for camera, _store in cameras])
+            # Read the raw Redis values so malformed encoding in one camera's
+            # sample does not abort decoding the rest of the batch.
+            health = FrameBuffer().health_samples([camera.id for camera, _store in cameras])
         except redis.exceptions.RedisError:
             log.warning("camera health: frame telemetry unavailable")
             return
 
         observed_at = datetime.now(timezone.utc).timestamp()
+        invalid_samples = 0
         for camera, store in cameras:
+            sample = health.get(camera.id, {})
+            frame_at = current_frame_timestamp(sample, now=observed_at)
+            if (
+                sample is None
+                or ("camera_id" in sample and (
+                    type(sample["camera_id"]) is not int or sample["camera_id"] != camera.id
+                ))
+                or (sample.get("last_frame_at") is not None and frame_at is None)
+            ):
+                invalid_samples += 1
+                continue
+
             start_key = f"vg:cam_offline:start:{camera.id}"
             sent_key = f"vg:cam_offline:sent:{camera.id}"
-            frame_at = current_frame_timestamp(health.get(camera.id), now=observed_at)
             fresh = frame_at is not None and observed_at - frame_at <= CAMERA_OFFLINE_THRESHOLD_SECONDS
             episode = r.get(start_key)
             if not episode:
@@ -671,6 +685,8 @@ def camera_health_check() -> None:
                 r.eval(_CLEAR_CAMERA_OUTAGE_LUA, 2, start_key, sent_key, episode)
             else:
                 r.set(sent_key, episode, ex=CAMERA_HEALTH_STATE_TTL_SECONDS)
+        if invalid_samples:
+            log.warning("camera health: ignored invalid telemetry for %d camera(s)", invalid_samples)
 
 
 # ---- Uniform-violation manager notification ---------------------------

@@ -107,6 +107,22 @@ def test_health_many_skips_non_object_rows_and_keeps_camera_ids_aligned():
     redis_client.mget.assert_called_once_with([f"vg:health:{cid}" for cid in camera_ids])
 
 
+def test_health_samples_preserve_invalid_rows_without_fabricating_missing_records():
+    redis_client = Mock()
+    redis_client.mget.return_value = [
+        None, b"{}", b"", b'{"last_frame_at": 98.5}', b"null", b"[]", b"{bad", b"\xff",
+    ]
+    camera_ids = list(range(1, 9))
+
+    samples = frame_buffer.FrameBuffer(redis_client).health_samples(camera_ids)
+
+    assert samples == {
+        2: {}, 3: None, 4: {"last_frame_at": 98.5},
+        5: None, 6: None, 7: None, 8: None,
+    }
+    redis_client.mget.assert_called_once_with([f"vg:health:{cid}" for cid in camera_ids])
+
+
 @pytest.fixture
 def isolated_redis():
     socket = os.environ.get("VG_FRAME_BUFFER_TEST_SOCKET")

@@ -81,7 +81,7 @@ def monitoring(monkeypatch):
             fresh_id: {"last_frame_at": (NOW - timedelta(seconds=30)).timestamp()},
             stale_id: {"last_frame_at": (NOW - timedelta(minutes=6)).timestamp()},
         })
-        monkeypatch.setattr(FrameBuffer, "health_many", read_health)
+        monkeypatch.setattr(FrameBuffer, "health_samples", read_health)
         yield SimpleNamespace(
             broker=broker, send=send, read_health=read_health, states=states, db=db,
             fresh_id=fresh_id, stale_id=stale_id,
@@ -274,3 +274,51 @@ def test_camera_health_preserves_alert_state_when_redis_telemetry_is_unavailable
     monitoring.send.assert_not_called()
     monitoring.broker.set.assert_not_called()
     monitoring.broker.delete.assert_not_called()
+
+
+@pytest.mark.parametrize("sample", [
+    None,
+    {"last_frame_at": "invalid"},
+    {"last_frame_at": True},
+    {"last_frame_at": "Infinity"},
+    {"last_frame_at": (NOW + timedelta(minutes=2)).timestamp()},
+    {"camera_id": "invalid", "last_frame_at": (NOW - timedelta(minutes=6)).timestamp()},
+])
+def test_camera_health_does_not_open_an_outage_from_invalid_samples(monitoring, sample):
+    monitoring.read_health.return_value[monitoring.stale_id] = sample
+
+    alerting.camera_health_check.run()
+
+    assert monitoring.states[monitoring.stale_start] == monitoring.episode
+    assert monitoring.states[monitoring.stale_sent] == "1"
+    assert monitoring.db.query(Alert).count() == 0
+
+
+def test_camera_health_cannot_confirm_recovery_with_another_cameras_frame(monitoring):
+    alerting.camera_health_check.run()
+    _prepare_camera_recovery(monitoring)
+    monitoring.read_health.return_value[monitoring.stale_id]["camera_id"] = monitoring.fresh_id
+
+    alerting.camera_health_check.run()
+
+    assert monitoring.states[monitoring.stale_start] == monitoring.episode
+    assert monitoring.states[monitoring.stale_sent] == monitoring.episode
+    assert "recovery_frame_at" not in monitoring.db.query(DetectionEvent).one().extra
+
+
+@pytest.mark.parametrize("sample", ["absent", "status_only", "explicit_no_frame"])
+def test_camera_health_keeps_alerting_when_there_is_no_frame(monitoring, sample):
+    if sample == "absent":
+        monitoring.read_health.return_value.pop(monitoring.stale_id)
+    else:
+        health = {"camera_id": monitoring.stale_id, "fps": 0}
+        if sample == "explicit_no_frame":
+            health["last_frame_at"] = None
+        monitoring.read_health.return_value[monitoring.stale_id] = health
+
+    alerting.camera_health_check.run()
+
+    event = monitoring.db.query(DetectionEvent).one()
+    assert event.camera_id == monitoring.stale_id
+    assert event.detection_type == "camera_offline"
+    assert event.extra["last_frame_at"] is None
