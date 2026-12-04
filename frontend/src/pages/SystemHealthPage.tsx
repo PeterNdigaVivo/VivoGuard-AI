@@ -23,6 +23,7 @@ interface SystemHealth {
     cameras_expected: number
     cameras_recording: number
     cameras_missing: number
+    missing_recordings_by_frame_status?: { fresh: number; no_fresh_frame: number }
     recorders_missing_with_live_process?: number
     fresh_snapshot_cameras_without_recording?: number
   } | null
@@ -218,6 +219,18 @@ export default function SystemHealthPage() {
             <div>
               <div className="text-xs text-slate-500 dark:text-slate-400">Missing recordings</div>
               <div className="text-xl font-semibold">{recording.cameras_missing}</div>
+              {recording.cameras_missing > 0 && recording.missing_recordings_by_frame_status && (
+                <dl className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  <div className="flex gap-2">
+                    <dt>With fresh stream frames</dt>
+                    <dd>{recording.missing_recordings_by_frame_status.fresh}</dd>
+                  </div>
+                  <div className="flex gap-2">
+                    <dt>Without fresh stream frames</dt>
+                    <dd>{recording.missing_recordings_by_frame_status.no_fresh_frame}</dd>
+                  </div>
+                </dl>
+              )}
               {(recording.recorders_missing_with_live_process ?? 0) > 0 && (
                 <div className="text-xs text-slate-500 dark:text-slate-400">
                   {recording.recorders_missing_with_live_process} with a live recorder and no fresh output

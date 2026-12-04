@@ -53,7 +53,7 @@ def _pipeline_age_seconds(
     return now - timestamp if timestamp is not None else None
 
 
-def _inference_count(pipeline: dict, field: str) -> int | None:
+def _coverage_count(pipeline: dict, field: str) -> int | None:
     value = pipeline.get(field)
     return value if type(value) is int and value >= 0 else None
 
@@ -63,18 +63,18 @@ def _proof_of_life_state(pipeline: dict | None, *, now: float) -> str:
     age = _pipeline_age_seconds(pipeline, now=now)
     if not pipeline or age is None or age > 10 * 60:
         return "offline"
-    total = _inference_count(pipeline, "cameras_total")
-    fresh = _inference_count(pipeline, "cameras_fresh")
-    active = _inference_count(pipeline, "cameras_actively_inferencing")
+    total = _coverage_count(pipeline, "cameras_total")
+    fresh = _coverage_count(pipeline, "cameras_fresh")
+    active = _coverage_count(pipeline, "cameras_actively_inferencing")
     if (
         age > INFERENCE_HEARTBEAT_MAX_AGE_SECONDS
         or total is None
         or fresh != total
         or active is None
         or not 1 <= active <= total
-        or _inference_count(pipeline, "cameras_waiting_for_worker") != 0
-        or _inference_count(pipeline, "critical_cameras_overdue") != 0
-        or _inference_count(pipeline, "standard_cameras_overdue") != 0
+        or _coverage_count(pipeline, "cameras_waiting_for_worker") != 0
+        or _coverage_count(pipeline, "critical_cameras_overdue") != 0
+        or _coverage_count(pipeline, "standard_cameras_overdue") != 0
     ):
         return "degraded"
     return "active"
@@ -153,7 +153,29 @@ def _inference_worker_backends(r, pipeline: dict | None, *, now: float | None = 
 
 
 def _current_recording_pipeline(raw_pipeline, *, now: float) -> dict | None:
-    return current_recording_heartbeat(raw_pipeline, now=now)
+    snapshot = current_recording_heartbeat(raw_pipeline, now=now)
+    if snapshot is None:
+        return None
+
+    # Derive this breakdown only from counts that reconcile within one heartbeat.
+    snapshot.pop("missing_recordings_by_frame_status", None)
+    if snapshot.get("status") != "degraded" or snapshot.get("window_active") is False:
+        return snapshot
+
+    expected = _coverage_count(snapshot, "cameras_expected")
+    recording = _coverage_count(snapshot, "cameras_recording")
+    missing = _coverage_count(snapshot, "cameras_missing")
+    fresh = _coverage_count(snapshot, "recorders_missing_with_fresh_frame")
+    if (
+        expected is not None and recording is not None
+        and missing is not None and fresh is not None
+        and fresh <= missing == expected - recording
+    ):
+        snapshot["missing_recordings_by_frame_status"] = {
+            "fresh": fresh,
+            "no_fresh_frame": missing - fresh,
+        }
+    return snapshot
 
 
 def _inference_baseline(db: Session, *, now: datetime) -> dict:
@@ -415,10 +437,10 @@ def proof_of_life(db: Session = Depends(get_db), _u=Depends(get_current_user)):
         "latest_alert_at": latest_alert.isoformat() if latest_alert else None,
         "latest_alert_age_seconds": age_seconds(latest_alert),
         "pipeline_age_seconds": int(pipeline_age) if pipeline_age is not None else None,
-        "cameras_total": _inference_count(coverage, "cameras_total"),
-        "cameras_fresh": _inference_count(coverage, "cameras_fresh"),
-        "cameras_actively_inferencing": _inference_count(coverage, "cameras_actively_inferencing"),
-        "cameras_waiting_for_worker": _inference_count(coverage, "cameras_waiting_for_worker"),
-        "inference_queue_depth": _inference_count(coverage, "inference_queue_depth"),
+        "cameras_total": _coverage_count(coverage, "cameras_total"),
+        "cameras_fresh": _coverage_count(coverage, "cameras_fresh"),
+        "cameras_actively_inferencing": _coverage_count(coverage, "cameras_actively_inferencing"),
+        "cameras_waiting_for_worker": _coverage_count(coverage, "cameras_waiting_for_worker"),
+        "inference_queue_depth": _coverage_count(coverage, "inference_queue_depth"),
         "estimated_full_rotation_seconds": rotation if rotation is not None and rotation >= 0 else None,
     }

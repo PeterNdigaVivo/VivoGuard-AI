@@ -217,6 +217,49 @@ def test_recording_pipeline_retains_fresh_degraded_coverage():
     assert _current_recording_pipeline(json.dumps(snapshot), now=1_000) == snapshot
 
 
+@pytest.mark.parametrize("fresh, expected", [(14, 21), (0, 35), (35, 0)])
+def test_recording_pipeline_breaks_down_gaps_by_frame_status(fresh, expected):
+    raw = json.dumps({
+        "status": "degraded", "last_run_ts": 950,
+        "cameras_recording": 46, "cameras_expected": 81, "cameras_missing": 35,
+        "recorders_missing_with_fresh_frame": fresh,
+    })
+
+    snapshot = _current_recording_pipeline(raw, now=1_000)
+
+    assert snapshot["missing_recordings_by_frame_status"] == {
+        "fresh": fresh, "no_fresh_frame": expected,
+    }
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"recorders_missing_with_fresh_frame": None},
+        {"recorders_missing_with_fresh_frame": True},
+        {"recorders_missing_with_fresh_frame": "14"},
+        {"recorders_missing_with_fresh_frame": -1},
+        {"recorders_missing_with_fresh_frame": 36},
+        {"cameras_missing": 36},
+        {"cameras_recording": -1, "cameras_expected": 34},
+        {"status": "inactive"},
+    ],
+)
+def test_recording_pipeline_preserves_summary_without_a_valid_gap_breakdown(override):
+    raw = json.dumps({
+        "status": "degraded", "last_run_ts": 950,
+        "cameras_recording": 46, "cameras_expected": 81, "cameras_missing": 35,
+        "recorders_missing_with_fresh_frame": 14,
+        "missing_recordings_by_frame_status": {"fresh": 35, "no_fresh_frame": 0},
+        **override,
+    })
+
+    snapshot = _current_recording_pipeline(raw, now=1_000)
+
+    assert snapshot["cameras_missing"] == override.get("cameras_missing", 35)
+    assert "missing_recordings_by_frame_status" not in snapshot
+
+
 @pytest.mark.parametrize("timestamp", [b'"invalid"', b'"NaN"', b'"-Infinity"', b'"Infinity"', b"null"])
 def test_proof_of_life_responds_when_heartbeat_is_invalid(monkeypatch, timestamp: bytes) -> None:
     frame_buffer = Mock()
