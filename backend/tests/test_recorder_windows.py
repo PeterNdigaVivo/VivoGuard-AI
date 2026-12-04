@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -547,10 +547,23 @@ class _RecorderHealthRedis:
         return iter(self.values)
 
     def get(self, key: str):
+        if key.startswith("vg:health:") and key not in self.values:
+            camera_id = int(key.rsplit(":", 1)[-1])
+            return json.dumps({"camera_id": camera_id, "last_frame_at": recorder.time.time()})
         return self.values.get(key)
 
     def exists(self, key: str) -> bool:
         return int(key.rsplit(":", 1)[-1]) in {2, 3}
+
+    def pipeline(self, *, transaction):
+        assert transaction is True
+        operations = []
+        pipeline = MagicMock()
+        pipeline.__enter__.return_value = pipeline
+        pipeline.exists.side_effect = lambda key: operations.append((self.exists, key))
+        pipeline.get.side_effect = lambda key: operations.append((self.get, key))
+        pipeline.execute.side_effect = lambda: [read(key) for read, key in operations]
+        return pipeline
 
 
 def test_recording_health_counts_only_expected_live_cameras(monkeypatch) -> None:
@@ -693,6 +706,44 @@ def test_recording_health_counts_only_fresh_snapshot_cameras_missing_recording(m
     assert snapshot["recorders_missing_with_fresh_frame"] == 2
     assert snapshot["fresh_snapshot_cameras_without_recording"] == 1
     assert snapshot["status"] == "degraded"
+
+
+@pytest.mark.parametrize(("health", "has_jpeg", "is_fresh"), [
+    ('{"camera_id":2,"last_frame_at":970}', True, True),
+    ('{"last_frame_at":999}', True, True),
+    ('{"camera_id":2,"last_frame_at":969}', True, False),
+    ('{"camera_id":2,"last_frame_at":1001}', True, False),
+    ('{"camera_id":3,"last_frame_at":999}', True, False),
+    ('{"camera_id":2,"last_health_at":999}', True, False),
+    ('{"camera_id":2,"last_frame_at":true}', True, False),
+    ('invalid JSON', True, False),
+    (None, True, False),
+    ('{"camera_id":2,"last_frame_at":999}', False, False),
+])
+def test_recorder_health_and_repair_require_current_buffered_frame(
+    monkeypatch, health, has_jpeg, is_fresh,
+):
+    redis = _RepairRedis()
+    redis.live_frames = {2} if has_jpeg else set()
+    redis.values["vg:health:2"] = health
+    camera = SimpleNamespace(id=2, transport="http_snapshot")
+    monkeypatch.setattr(recorder, "_key_cameras", lambda _db: [camera])
+    monkeypatch.setattr(recorder, "_pid_is_ffmpeg", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(recorder, "_owned_recorder_outputs", dict)
+    monkeypatch.setattr(recorder, "_close_dead_recording_attempts", Mock())
+    monkeypatch.setattr(recorder, "_close_stale_camera_recordings", Mock())
+    monkeypatch.setattr(recorder.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(recorder.time, "sleep", Mock())
+    start = Mock(return_value=True)
+    monkeypatch.setattr(recorder, "_start_camera", start)
+    db = Mock()
+
+    snapshot = _recording_health_snapshot(db, redis, "current")
+    assert snapshot["cameras_recording"] == 0
+    assert snapshot["recorders_missing_with_fresh_frame"] == int(is_fresh)
+    assert snapshot["fresh_snapshot_cameras_without_recording"] == int(is_fresh)
+    assert _repair_missing_recordings(db, redis, "current", 600) == int(is_fresh)
+    assert start.call_count == int(is_fresh)
 
 
 def test_recording_health_aggregates_safe_failure_reasons(monkeypatch) -> None:

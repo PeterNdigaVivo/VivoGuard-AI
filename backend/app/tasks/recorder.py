@@ -52,6 +52,7 @@ from filelock import FileLock, Timeout
 from sqlalchemy import and_, or_, select
 
 from app.config import settings
+from app.stream.frame_buffer import fresh_buffered_frame_camera_ids
 from app.tasks.celery_app import celery_app
 from app.utils.evidence_files import (
     RECORDING_WINDOW_ID, clip_event_time, encoded_video_duration_seconds, evidence_sha256,
@@ -738,16 +739,9 @@ def _recording_health_snapshot(db, r, window_id: str | None, *,
         )
         active_ids.update(verified_ids)
         _remember_recording_coverage(r, window_id, verified_ids)
-    # A vg:frame key proves fresh pixels reached the streamer within its
-    # short TTL. Its absence does not prove the camera/NVR feed is offline:
-    # an independent recorder process can still be receiving that feed.
-    frame_fresh_ids = (
-        {
-            camera_id for camera_id in expected_ids
-            if r.exists(f"vg:frame:{camera_id}")
-        }
-        if window_id else set()
-    )
+    # An independent recorder can still receive media while the streamer
+    # has no usable buffered frame.
+    frame_fresh_ids = fresh_buffered_frame_camera_ids(r, sorted(expected_ids))
     expected = len(expected_ids)
     active = len(active_ids)
     missing_ids = expected_ids - active_ids
@@ -1026,8 +1020,10 @@ def _repair_missing_recordings(
         _restore_recording_tracking(r, untracked_writers, outputs, seconds)
     _close_dead_recording_attempts(db, window_id, dead_paths - live_paths)
 
+    repair_camera_ids = sorted(repair_ids)
+    fresh_frame_ids = fresh_buffered_frame_camera_ids(r, repair_camera_ids)
     repaired = 0
-    for camera_id in sorted(repair_ids):
+    for camera_id in repair_camera_ids:
         # Do not create futile rows for an offline feed, and do not retry a
         # camera more than once per five minutes when a second RTSP connection
         # is refused. The authoritative streamer remains untouched.
@@ -1045,8 +1041,7 @@ def _repair_missing_recordings(
                 _PROVEN_TTL_SECONDS - _ROLLOVER_PROOF_GRACE_SECONDS
                 <= proof_ttl <= _PROVEN_TTL_SECONDS
             )
-        if (not r.exists(f"vg:frame:{camera_id}")
-                and not recorder_was_proven):
+        if camera_id not in fresh_frame_ids and not recorder_was_proven:
             continue
         if not _reserve_repair(r, camera_id):
             continue

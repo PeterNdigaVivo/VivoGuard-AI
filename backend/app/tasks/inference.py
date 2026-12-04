@@ -32,7 +32,7 @@ import redis
 
 from app.ai.perf_tracker import REDIS_KEY_FMT as PERF_KEY_FMT
 from app.config import settings
-from app.stream.frame_buffer import inference_frame_timestamp
+from app.stream.frame_buffer import fresh_buffered_frame_camera_ids
 from app.tasks.celery_app import celery_app
 
 log = logging.getLogger(__name__)
@@ -193,30 +193,14 @@ def _camera_ids_with_fresh_frames(
     r: redis.Redis, camera_ids: list[int],
 ) -> set[int] | None:
     """Return cameras with usable buffered frames, or None when Redis cannot be checked."""
-    if not camera_ids:
-        return set()
     try:
-        # Use the same timestamp rules as the worker without fetching image bytes.
-        with r.pipeline(transaction=True) as pipe:
-            for camera_id in camera_ids:
-                pipe.exists(f"vg:frame:{camera_id}")
-                pipe.get(f"vg:health:{camera_id}")
-            samples = pipe.execute()
-        if len(samples) != 2 * len(camera_ids):
-            raise ValueError("incomplete Redis frame observations")
+        return fresh_buffered_frame_camera_ids(r, camera_ids)
     except Exception as exc:
         log.warning(
             "supervise_all: frame-freshness check failed; scheduling all "
             "AI-enabled cameras (%s)", type(exc).__name__,
         )
         return None
-
-    observed_at = time.time()
-    return {
-        camera_id
-        for camera_id, exists, raw_health in zip(camera_ids, samples[::2], samples[1::2])
-        if exists and inference_frame_timestamp(raw_health, camera_id, now=observed_at) is not None
-    }
 
 
 def _camera_is_latency_critical(camera) -> bool:

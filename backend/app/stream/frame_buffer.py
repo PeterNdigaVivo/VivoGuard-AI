@@ -88,6 +88,26 @@ def inference_frame_timestamp(raw_health: bytes | str | None, camera_id: int, *,
     return timestamp
 
 
+def fresh_buffered_frame_camera_ids(r: redis.Redis, camera_ids: list[int]) -> set[int]:
+    """Read frame presence and validated freshness together without loading image bytes."""
+    if not camera_ids:
+        return set()
+    with r.pipeline(transaction=True) as pipe:
+        for camera_id in camera_ids:
+            pipe.exists(f"vg:frame:{camera_id}")
+            pipe.get(f"vg:health:{camera_id}")
+        samples = pipe.execute()
+    if len(samples) != 2 * len(camera_ids):
+        raise ValueError("incomplete Redis frame observations")
+
+    observed_at = time.time()
+    return {
+        camera_id
+        for camera_id, exists, raw_health in zip(camera_ids, samples[::2], samples[1::2])
+        if exists and inference_frame_timestamp(raw_health, camera_id, now=observed_at) is not None
+    }
+
+
 class FrameBuffer:
     def __init__(self, r: redis.Redis | None = None):
         self.r = r or _redis()
