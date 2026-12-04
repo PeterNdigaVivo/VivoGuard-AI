@@ -503,6 +503,73 @@ def test_scorecard_uses_retained_recording_as_legacy_clip_denominator(db):
     assert card["clip_availability_rate"] == 0.0
 
 
+@pytest.mark.parametrize(("camera_kind", "coverage_at", "expected"), [
+    ("entrance", "observed", True),
+    ("entrance", "before_cutoff", True),
+    ("entrance_legacy_store", "observed", True),
+    ("event_camera", "observed", True),
+    ("entrance", "saved", False),
+    ("other_same_store", "both", False),
+    ("stale_store_ownership", "both", False),
+    ("declared_store_conflict", "both", False),
+    ("anchor_is_entrance", "both", False),
+    ("empty_entrance", "both", False),
+    ("entrance", "invalid_observation", None),
+])
+def test_opening_clip_sla_requires_recording_at_the_observed_time(
+    db, camera_kind, coverage_at, expected,
+):
+    now = datetime.now(timezone.utc)
+    store = Store(name="Synthetic Store", country="Kenya", timezone="Africa/Nairobi")
+    db.add(store)
+    db.flush()
+    camera = _camera(db)
+    source = camera if camera_kind == "event_camera" else _camera(db)
+    camera.store_id = source.store_id = store.id
+    if camera_kind != "event_camera":
+        db.add(Zone(
+            camera_id=source.id, name="Synthetic Area", polygon_coords_json=[],
+            detection_types_json=["counter" if camera_kind == "other_same_store" else "entry_exit"],
+        ))
+    if camera_kind == "anchor_is_entrance":
+        db.add(Zone(
+            camera_id=camera.id, name="Synthetic Anchor", polygon_coords_json=[],
+            detection_types_json=["entry_exit"],
+        ))
+    _, event = _alert(db, camera, "confirmed")
+    # Opening observation is before the report's alert cutoff, while the
+    # delayed alert itself is inside the report.
+    observed = now - timedelta(minutes=5, days=int(coverage_at == "before_cutoff"))
+    event.detection_type = "shop_open_close"
+    event.extra = {
+        "rule": "shop_opened_inferred",
+        "opened_at_iso": (
+            observed.replace(tzinfo=None).isoformat()
+            if coverage_at == "invalid_observation" else observed.isoformat()
+        ),
+    }
+    if camera_kind == "declared_store_conflict":
+        event.extra["store_id"] = store.id + 1
+    started = event.timestamp if coverage_at == "saved" else observed
+    ended = event.timestamp if coverage_at == "both" else started
+    db.add(RecordingClip(
+        camera_id=source.id, window_id="legacy-window", status="deleted",
+        store_id=(None if camera_kind == "entrance_legacy_store"
+                  else store.id + int(camera_kind == "stale_store_ownership")),
+        started_at=started - timedelta(minutes=1),
+        ended_at=ended + timedelta(minutes=1),
+        file_size_mb=0 if camera_kind == "empty_entrance" else 1,
+    ))
+    db.flush()
+
+    card = quality_scorecards(db, days=1)[0]
+    assert card["incident_clips_available"] == 0
+    assert card["clip_eligible_alerts"] == int(expected is True)
+    assert card["clip_ineligible_alerts"] == int(expected is False)
+    assert card["clip_eligibility_unknown"] == int(expected is None)
+    assert card["clip_availability_rate"] == (0.0 if expected is True else None)
+
+
 def test_threshold_crossing_verdict_is_not_sent_to_training(db, monkeypatch):
     cam = _camera(db)
     for index in range(19):

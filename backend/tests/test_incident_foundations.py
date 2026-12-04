@@ -1,3 +1,4 @@
+from datetime import timedelta, timezone
 from hashlib import sha256
 
 import pytest
@@ -303,6 +304,40 @@ def test_store_open_eligibility_requires_a_same_store_entrance_for_alternate_cam
         assert manifest.clip_eligible is expected
         assert manifest.clip_available is False
         assert manifest.ineligible_reason == (None if expected else "no_recording_coverage")
+
+
+@pytest.mark.parametrize(("coverage", "size", "eligible"), [
+    ("observed", 1, True),
+    ("saved", 1, False),
+    ("observed", 0, False),
+    ("invalid_observation", 1, None),
+])
+def test_opening_manifest_checks_coverage_at_actual_observation(coverage, size, eligible):
+    with _session() as db:
+        store, alert, event = _alert(db)
+        saved = event.timestamp.replace(tzinfo=timezone.utc)
+        observed = saved - timedelta(minutes=20)
+        event.detection_type = "shop_open_close"
+        event.extra = {
+            "rule": "shop_opened_late",
+            "opened_at_iso": "unreadable" if coverage == "invalid_observation" else observed.isoformat(),
+        }
+        at = observed if coverage == "observed" else saved
+        db.add(RecordingClip(
+            camera_id=event.camera_id, window_id="historical-window", status="deleted",
+            started_at=at - timedelta(minutes=1), ended_at=at + timedelta(minutes=1),
+            file_size_mb=size,
+        ))
+        db.flush()
+
+        record_alert_foundations(db, alert, event, store_id=store.id)
+        manifest = db.query(EvidenceManifest).one()
+
+        assert manifest.clip_eligible is eligible
+        if eligible is None:
+            assert manifest.ineligible_reason == "event_timestamp_invalid"
+        else:
+            assert manifest.ineligible_reason == (None if eligible else "no_recording_coverage")
 
 
 def test_alert_without_recording_is_excluded_from_clip_sla_denominator():

@@ -13,7 +13,8 @@ from app.models import (
     Alert, AlertQualityControl, AlertReviewDecision, AssuranceCase, Camera,
     DetectionEvent, EvidenceManifest, RecordingClip, Store,
 )
-from app.utils.evidence_files import alert_clip_file
+from app.services.incident_foundations import entrance_camera_ids_by_store
+from app.utils.evidence_files import alert_clip_file, clip_event_time, opening_recording_store_id
 
 MIN_REVIEWED_SAMPLES = 20
 ROLLING_SAMPLE_SIZE = 50
@@ -212,7 +213,8 @@ def alert_is_publishable(db: Session, *, alert_id: int, event_id: int) -> bool:
 
 
 def quality_scorecards(db: Session, *, days: int = 7) -> list[dict]:
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=days)
     rows = (db.query(Alert, DetectionEvent, Camera, Store)
               .join(DetectionEvent, Alert.event_id == DetectionEvent.id)
               .join(Camera, DetectionEvent.camera_id == Camera.id)
@@ -252,15 +254,33 @@ def quality_scorecards(db: Session, *, days: int = 7) -> list[dict]:
         for row in (db.query(EvidenceManifest)
                     .filter(EvidenceManifest.alert_id.in_(alert_ids)).all())
     } if alert_ids else {}
-    # Recording rows are retained after file pruning and therefore provide a
-    # durable eligibility denominator for legacy alerts whose shadow manifest
-    # predates explicit clip_eligible values.
-    recordings = (db.query(RecordingClip)
-                    .filter(RecordingClip.started_at <= datetime.now(timezone.utc),
-                            or_(RecordingClip.ended_at.is_(None),
-                                RecordingClip.ended_at >= cutoff)).all())
+    # Keep historical source rows for alerts without stored eligibility.
+    event_times = {
+        event.id: event_at
+        for _, event, _, _ in rows
+        if (event_at := clip_event_time(event)) is not None
+    }
+    entrances_by_store = entrance_camera_ids_by_store(db, {
+        camera.store_id for _, event, camera, _ in rows
+        if event.detection_type == "shop_open_close" and camera.store_id is not None
+    })
+    entrance_store_by_camera = {
+        camera_id: store_id
+        for store_id, entrances in entrances_by_store.items()
+        for camera_id in entrances
+    }
+    source_camera_ids = {event.camera_id for _, event, _, _ in rows} | set(entrance_store_by_camera)
+    recordings = (
+        db.query(RecordingClip).filter(
+            RecordingClip.camera_id.in_(source_camera_ids),
+            RecordingClip.started_at <= min(now, max(event_times.values())),
+            or_(RecordingClip.ended_at.is_(None), RecordingClip.ended_at >= min(event_times.values())),
+            or_(RecordingClip.file_size_mb.is_(None), RecordingClip.file_size_mb > 0),
+        ).all()
+        if event_times else []
+    )
     recording_intervals_by_camera: dict[int, list[tuple[datetime, datetime | None]]] = defaultdict(list)
-    recording_intervals_by_store: dict[int, list[tuple[datetime, datetime | None]]] = defaultdict(list)
+    entrance_intervals_by_store: dict[int, list[tuple[datetime, datetime | None]]] = defaultdict(list)
     for recording in recordings:
         started = (recording.started_at.replace(tzinfo=timezone.utc)
                    if recording.started_at.tzinfo is None
@@ -270,8 +290,9 @@ def quality_scorecards(db: Session, *, days: int = 7) -> list[dict]:
             ended = ended.replace(tzinfo=timezone.utc)
         interval = (started, ended)
         recording_intervals_by_camera[recording.camera_id].append(interval)
-        if recording.store_id is not None:
-            recording_intervals_by_store[recording.store_id].append(interval)
+        entrance_store = entrance_store_by_camera.get(recording.camera_id)
+        if entrance_store is not None and recording.store_id in (None, entrance_store):
+            entrance_intervals_by_store[entrance_store].append(interval)
     # Append-only history; the latest decision from each reviewer is their
     # current position for agreement measurement.
     latest_by_alert_reviewer = {}
@@ -312,12 +333,15 @@ def quality_scorecards(db: Session, *, days: int = 7) -> list[dict]:
                     verify_digest=False,
                 ) is not None:
                     clips += 1
-            elif eligibility is None and event.timestamp is not None:
-                event_at = (event.timestamp.replace(tzinfo=timezone.utc)
-                            if event.timestamp.tzinfo is None else event.timestamp)
+            elif eligibility is None and (event_at := event_times.get(event.id)) is not None:
                 intervals = recording_intervals_by_camera[event.camera_id]
-                if event.detection_type == "shop_open_close" and key[0] is not None:
-                    intervals = intervals + recording_intervals_by_store[key[0]]
+                if event.detection_type == "shop_open_close":
+                    opening_store = opening_recording_store_id(event, key[0])
+                    if (
+                        opening_store is not None
+                        and event.camera_id not in entrances_by_store.get(opening_store, ())
+                    ):
+                        intervals = intervals + entrance_intervals_by_store[opening_store]
                 covered = any(
                     started <= event_at and (ended is None or ended >= event_at)
                     for started, ended in intervals

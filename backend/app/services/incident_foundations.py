@@ -78,15 +78,26 @@ def _severity(event: DetectionEvent) -> str:
     return "info"
 
 
-def entrance_camera_ids(db: Session, store_id: int) -> set[int]:
-    """Return cameras configured with an entry/exit zone in this store."""
+def entrance_camera_ids_by_store(db: Session, store_ids: set[int]) -> dict[int, set[int]]:
+    """Return entry/exit cameras for the requested stores in one query."""
+    if not store_ids:
+        return {}
     zones = (
-        db.query(Zone.camera_id, Zone.detection_types_json)
+        db.query(Camera.store_id, Zone.camera_id, Zone.detection_types_json)
         .join(Camera, Camera.id == Zone.camera_id)
-        .filter(Camera.store_id == store_id)
+        .filter(Camera.store_id.in_(store_ids))
         .all()
     )
-    return {camera_id for camera_id, tags in zones if "entry_exit" in (tags or [])}
+    entrances: dict[int, set[int]] = {}
+    for store_id, camera_id, tags in zones:
+        if "entry_exit" in (tags or []):
+            entrances.setdefault(store_id, set()).add(camera_id)
+    return entrances
+
+
+def entrance_camera_ids(db: Session, store_id: int) -> set[int]:
+    """Return cameras configured with an entry/exit zone in this store."""
+    return entrance_camera_ids_by_store(db, {store_id}).get(store_id, set())
 
 
 def alert_clip_source_missing(
@@ -113,7 +124,7 @@ def alert_clip_source_missing(
 
 def clip_eligibility(
     db: Session, event: DetectionEvent, *, store_id: int | None = None,
-) -> tuple[bool, str | None]:
+) -> tuple[bool | None, str | None]:
     """Return whether an incident clip was expected for this event.
 
     Recording rows are retained after their files are pruned, so they are a
@@ -129,13 +140,17 @@ def clip_eligibility(
     if event.timestamp is None:
         return False, "event_timestamp_missing"
 
+    event_at = clip_event_time(event)
+    if event_at is None:
+        return None, "event_timestamp_invalid"
     q = db.query(RecordingClip.id).filter(
-        RecordingClip.started_at <= event.timestamp,
-        or_(RecordingClip.ended_at.is_(None),
-            RecordingClip.ended_at >= event.timestamp),
+        RecordingClip.started_at <= event_at,
+        or_(RecordingClip.ended_at.is_(None), RecordingClip.ended_at >= event_at),
+        or_(RecordingClip.file_size_mb.is_(None), RecordingClip.file_size_mb > 0),
     )
     if q.filter(RecordingClip.camera_id == event.camera_id).first() is not None:
         return True, None
+    store_id = opening_recording_store_id(event, store_id)
     if event.detection_type == "shop_open_close" and store_id is not None:
         entrances = entrance_camera_ids(db, store_id)
         if entrances and event.camera_id not in entrances:
