@@ -575,6 +575,20 @@ def _any_recording_alive(r) -> bool:
     return False
 
 
+def _remember_recording_coverage(r, window_id: str, camera_ids: set[int]) -> None:
+    """Keep a recovery hint for cameras with recently verified recording media."""
+    for camera_id in camera_ids:
+        try:
+            r.set(
+                _PROVEN_KEY_FMT.format(cam=camera_id),
+                window_id,
+                ex=_PROVEN_TTL_SECONDS,
+            )
+        except Exception:
+            # Coverage can still be measured if writing a recovery hint fails.
+            pass
+
+
 def _recording_coverage_ids(
     r, window_id: str, expected_ids: set[int],
 ) -> tuple[set[int], set[int], set[int], set[str]]:
@@ -609,22 +623,8 @@ def _recording_coverage_ids(
                 dead_paths.add(path)
         except Exception:
             continue
-    # Preserve evidence that these independent recorders worked in the
-    # current window.  A streamer frame is sufficient proof for an initial
-    # repair, but its absence does not prove the recorder feed is unavailable.
-    # Mark after SCAN iteration so Redis-like test doubles and alternate
-    # clients cannot invalidate an in-progress key iterator.
-    for camera_id in active_ids:
-        try:
-            r.set(
-                _PROVEN_KEY_FMT.format(cam=camera_id),
-                window_id,
-                ex=_PROVEN_TTL_SECONDS,
-            )
-        except Exception:
-            # Health collection must remain read-safe even when Redis is
-            # briefly unable to persist the recovery hint.
-            pass
+    # Save the recovery hints after iterating the process tracking keys.
+    _remember_recording_coverage(r, window_id, active_ids)
     return active_ids, live_process_ids, starting_ids, dead_paths
 
 
@@ -726,6 +726,13 @@ def _recording_health_snapshot(db, r, window_id: str | None, *,
         _recording_coverage_ids(r, window_id, expected_ids)
         if window_id else (set(), set(), set(), set())
     )
+    if window_id:
+        # Redis tracking can disappear while a source keeps recording.
+        verified_ids = _current_window_writing_camera_ids(
+            db, window_id, camera_ids=expected_ids - active_ids,
+        )
+        active_ids.update(verified_ids)
+        _remember_recording_coverage(r, window_id, verified_ids)
     # A vg:frame key proves fresh pixels reached the streamer within its
     # short TTL. Its absence does not prove the camera/NVR feed is offline:
     # an independent recorder process can still be receiving that feed.
@@ -954,15 +961,21 @@ def _live_recording_outputs(db, window_id: str, camera_ids: set[int], live_paths
     )
 
 
-def _current_window_has_writing_source(db, window_id: str) -> bool:
+def _current_window_writing_camera_ids(
+    db, window_id: str, *, camera_ids: set[int] | None = None,
+) -> set[int]:
+    """Recover camera coverage from live outputs with verifiable recording media."""
+    if camera_ids is not None and not camera_ids:
+        return set()
     live_paths = set(_owned_recorder_outputs().values())
     if not live_paths:
-        return False
-    camera_ids = {int(camera.id) for camera in _key_cameras(db)}
-    return any(
-        _recording_output_has_data(path)
-        for _, path in _live_recording_outputs(db, window_id, camera_ids, live_paths)
-    )
+        return set()
+    if camera_ids is None:
+        camera_ids = {int(camera.id) for camera in _key_cameras(db)}
+    return {
+        camera_id for camera_id, path in _live_recording_outputs(db, window_id, camera_ids, live_paths)
+        if _recording_output_has_data(path)
+    }
 
 
 def _repair_missing_recordings(
@@ -1108,7 +1121,7 @@ def _run_tick(r) -> None:
             if remaining > 30:
                 # A restart can leave the window marker but kill its recorders.
                 # Missing PID keys can also leave healthy writers in the same window.
-                if _any_recording_alive(r) or _current_window_has_writing_source(db, window_id):
+                if _any_recording_alive(r) or _current_window_writing_camera_ids(db, window_id):
                     previous_window_id = None
                     window_age = now_eat.timestamp() - wstart.timestamp()
                     if 0 <= window_age < _ROLLOVER_PROOF_GRACE_SECONDS:

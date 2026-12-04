@@ -1223,6 +1223,61 @@ def test_recorder_tick_checks_live_outputs_when_all_pid_keys_are_missing(
         )
 
 
+@pytest.mark.parametrize(
+    ("source_state", "count"),
+    [
+        ("writing", 1),
+        ("stale_tracking", 1),
+        ("other_window", 0),
+        ("completed", 0),
+        ("different_output", 0),
+        ("stale_media", 0),
+        ("incomplete_media", 0),
+    ],
+)
+def test_recording_health_counts_verified_writers_without_pid_tracking(
+    monkeypatch, tmp_path, source_state, count,
+):
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    window_id = "20260821_0700"
+    row_window = "20260821_0000" if source_state == "other_window" else window_id
+    source = tmp_path / row_window / "0" / "2.mp4"
+    source.parent.mkdir(parents=True)
+    fragment = _mp4_box(b"mdat", b"sample")
+    source.write_bytes(fragment[:-1] if source_state == "incomplete_media" else fragment)
+    if source_state == "stale_media":
+        stale = source.stat().st_mtime - 600
+        os.utime(source, (stale, stale))
+    output = source.with_name("2_other.mp4") if source_state == "different_output" else source
+    broker = _RepairRedis()
+    broker.values.clear()
+    broker.live_frames.clear()
+    if source_state == "stale_tracking":
+        broker.values["vg:recording:pid:2"] = json.dumps({
+            "pid": 303, "window_id": window_id, "path": str(source),
+        })
+    monkeypatch.setattr(recorder, "_pid_is_ffmpeg", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(recorder, "_key_cameras", lambda _db: [SimpleNamespace(id=2)])
+    monkeypatch.setattr(recorder, "_owned_recorder_outputs", lambda: {202: str(output)})
+
+    with sessionmaker(bind=engine)() as db:
+        db.add(RecordingClip(
+            camera_id=2, window_id=row_window, file_path=str(source),
+            started_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+            status="completed" if source_state == "completed" else "recording",
+        ))
+        db.commit()
+        result = _recording_health_snapshot(db, broker, window_id)
+
+    assert result["cameras_expected"] == 1
+    assert result["cameras_recording"] == count
+    assert result["cameras_missing"] == 1 - count
+    assert result["recorders_active_without_fresh_frame"] == count
+    assert result["status"] == ("healthy" if count else "degraded")
+    assert broker.get("vg:recording:proven:2") == (window_id if count else None)
+
+
 def test_overlapping_recorder_tick_skips_window_changes(monkeypatch, tmp_path):
     broker = Mock()
     connect = Mock(return_value=broker)
