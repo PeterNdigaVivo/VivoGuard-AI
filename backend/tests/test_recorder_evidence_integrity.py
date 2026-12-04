@@ -458,22 +458,32 @@ def test_clip_extractor_retries_one_distinct_overlapping_source(
 
 @pytest.mark.parametrize("backfill", [False, True])
 @pytest.mark.parametrize("entrance_succeeds", [False, True])
+@pytest.mark.parametrize("opening_timestamp", ["absent", "observed", "invalid", "future"])
 def test_open_clip_falls_back_to_event_recording_after_entrance_failure(
-    monkeypatch, tmp_path, backfill, entrance_succeeds,
+    monkeypatch, tmp_path, backfill, entrance_succeeds, opening_timestamp,
 ):
     event_ts = datetime(2026, 8, 25, 9, 0, tzinfo=timezone.utc)
     alert = SimpleNamespace(id=1)
+    saved_at = event_ts if opening_timestamp == "absent" else event_ts + timedelta(minutes=20)
+    extra = {"rule": "shop_opened_inferred"}
+    if opening_timestamp != "absent":
+        extra["opened_at_iso"] = {
+            "observed": event_ts.astimezone(timezone(timedelta(hours=3))).isoformat(),
+            "invalid": "unreadable",
+            "future": (saved_at + timedelta(seconds=1)).isoformat(),
+        }[opening_timestamp]
     event = SimpleNamespace(
-        camera_id=1, timestamp=event_ts, detection_type="shop_open_close", extra={},
+        camera_id=1, timestamp=saved_at, detection_type="shop_open_close", extra=extra,
     )
     source_dir = tmp_path / "clips" / "20260825_0900" / "0"
     source_dir.mkdir(parents=True)
+    recorded_until = event_ts if opening_timestamp == "observed" else saved_at
     entrance, own, unused = [
         SimpleNamespace(
             id=source_id, camera_id=camera_id, store_id=None, window_id="20260825_0900",
             file_path=str(source_dir / f"{camera_id}_{source_id}.mp4"),
             started_at=event_ts - timedelta(minutes=10),
-            ended_at=event_ts + timedelta(minutes=1),
+            ended_at=recorded_until + timedelta(minutes=1),
         )
         for source_id, camera_id in [(2, 2), (1, 1), (3, 1)]
     ]
@@ -485,8 +495,8 @@ def test_open_clip_falls_back_to_event_recording_after_entrance_failure(
     db.scalars.return_value = candidates
     attempted = []
 
-    def extract(_db, _alert, _event, source, _timestamp):
-        attempted.append(source.id)
+    def extract(_db, _alert, _event, source, timestamp):
+        attempted.append((source.id, timestamp))
         return source.id == entrance.id and entrance_succeeds
 
     rows = [] if backfill else [(alert, event, own), (alert, event, unused)]
@@ -502,8 +512,12 @@ def test_open_clip_falls_back_to_event_recording_after_entrance_failure(
 
     recorder.extract_pending_clips.run()
 
-    assert attempted == ([entrance.id] if entrance_succeeds else [entrance.id, own.id])
-    if backfill and not entrance_succeeds:
+    expected = [entrance.id] if entrance_succeeds else [entrance.id, own.id]
+    if opening_timestamp in ("invalid", "future"):
+        expected = []
+    assert attempted == [(source_id, event_ts) for source_id in expected]
+    assert event.timestamp == saved_at
+    if backfill and expected and not entrance_succeeds:
         candidates.close.assert_called_once_with()
 
 
