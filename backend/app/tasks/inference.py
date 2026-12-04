@@ -334,30 +334,13 @@ def _critical_gap_headroom_seconds() -> int:
     return int(CRITICAL_GAP_SLA_SECONDS - _critical_gap_budget_seconds())
 
 
-def _last_run_ages(
-    r: redis.Redis, camera_ids: list[int], *, now: float | None,
-) -> dict[int, float | None]:
-    pipe = r.pipeline(transaction=False)
-    for camera_id in camera_ids:
-        pipe.get(LAST_RUN_KEY_FMT.format(camera_id=camera_id))
-    values = pipe.execute()
-    # Sample the clock after reading so a completion during the read is valid.
-    observed_at = time.time() if now is None else float(now)
-    ages: dict[int, float | None] = dict.fromkeys(camera_ids)
-    for camera_id, value in zip(camera_ids, values):
-        timestamp = _valid_last_run_timestamp(value, now=observed_at)
-        if timestamp is not None:
-            ages[camera_id] = observed_at - timestamp
-    return ages
-
-
 def _critical_gap_health(
     r: redis.Redis,
     camera_ids: list[int],
     *,
     now: float | None = None,
 ) -> dict:
-    """Measure critical-camera gaps from completed inference work."""
+    """Measure critical-camera gaps from proven frame processing."""
     if not camera_ids:
         return {
             "critical_cameras_total": 0,
@@ -371,7 +354,7 @@ def _critical_gap_health(
             "critical_gap_headroom_seconds": _critical_gap_headroom_seconds(),
         }
     try:
-        ages = _last_run_ages(r, camera_ids, now=now)
+        ages = _inference_work_ages(r, camera_ids, now=now)
         overdue = sorted(
             camera_id for camera_id, age in ages.items()
             if age is None or age > CRITICAL_GAP_SLA_SECONDS
@@ -407,12 +390,15 @@ def _critical_gap_health(
         }
 
 
-def _processed_frame_timestamp(value, *, now: float) -> float | None:
+def _processed_frame_timestamp(value, camera_id: int, *, now: float) -> float | None:
     try:
         sample = json.loads(value)
     except (TypeError, ValueError):
         return None
     if not isinstance(sample, dict):
+        return None
+    sample_camera_id = sample.get("camera_id")
+    if type(sample_camera_id) is not int or sample_camera_id != camera_id:
         return None
     window_frames = sample.get("window_n")
     if type(window_frames) is not int or window_frames <= 0:
@@ -420,7 +406,7 @@ def _processed_frame_timestamp(value, *, now: float) -> float | None:
     return _valid_last_run_timestamp(sample.get("ts"), now=now)
 
 
-def _standard_work_ages(
+def _inference_work_ages(
     r: redis.Redis, camera_ids: list[int], *, now: float | None,
 ) -> dict[int, float | None]:
     pipe = r.pipeline(transaction=False)
@@ -434,7 +420,7 @@ def _standard_work_ages(
     ages: dict[int, float | None] = dict.fromkeys(camera_ids)
     for camera_id, completion, sample in zip(camera_ids, values[:count], values[count:]):
         completed = _valid_last_run_timestamp(completion, now=observed_at)
-        processed = _processed_frame_timestamp(sample, now=observed_at)
+        processed = _processed_frame_timestamp(sample, camera_id, now=observed_at)
         latest_work = max(completed or 0.0, processed or 0.0)
         if latest_work:
             ages[camera_id] = observed_at - latest_work
@@ -463,7 +449,7 @@ def _standard_gap_health(
             "standard_gap_sla_seconds": int(STANDARD_GAP_SLA_SECONDS),
         }
     try:
-        ages = _standard_work_ages(r, camera_ids, now=now)
+        ages = _inference_work_ages(r, camera_ids, now=now)
         overdue = sorted(
             camera_id for camera_id, age in ages.items()
             if age is None or age > STANDARD_GAP_SLA_SECONDS

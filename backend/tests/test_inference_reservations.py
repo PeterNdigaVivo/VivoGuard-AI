@@ -808,44 +808,51 @@ def test_standard_repair_preserves_live_or_recent_reservations(condition):
     assert r.values[lock] == "current-task"
 
 
-def test_standard_coverage_uses_newer_processed_frames_during_long_tasks():
+@pytest.mark.parametrize("tier", ["critical", "standard"])
+def test_coverage_uses_newer_processed_frames_during_long_tasks(tier):
     r = FakeLastRunRedis(
         {1: "10", 2: None, 3: "950", 4: "10"},
         samples={
-            1: json.dumps({"window_n": 100, "ts": 960}),
-            2: json.dumps({"window_n": 1, "ts": 955}),
-            3: json.dumps({"window_n": 100, "ts": 920}),
+            1: json.dumps({"camera_id": 1, "window_n": 100, "ts": 960}),
+            2: json.dumps({"camera_id": 2, "window_n": 1, "ts": 955}),
+            3: json.dumps({"camera_id": 3, "window_n": 100, "ts": 920}),
         },
     )
 
-    health = inference._standard_gap_health(r, [1, 2, 3, 4], now=1000)
-    assert health["standard_camera_ids_overdue"] == [4]
-    assert health["standard_cameras_never_started"] == 0
-    assert health["standard_max_gap_seconds"] == 990.0
+    measure = getattr(inference, f"_{tier}_gap_health")
+    health = measure(r, [1, 2, 3, 4], now=1000)
+    assert health[f"{tier}_camera_ids_overdue"] == [4]
+    assert health[f"{tier}_cameras_never_started"] == 0
+    assert health[f"{tier}_max_gap_seconds"] == 990.0
 
-    health = inference._standard_gap_health(r, [1, 2, 3], now=1000)
-    assert health["standard_cameras_overdue"] == 0
-    assert health["standard_max_gap_seconds"] == 50.0
+    health = measure(r, [1, 2, 3], now=1000)
+    assert health[f"{tier}_cameras_overdue"] == 0
+    assert health[f"{tier}_max_gap_seconds"] == 50.0
 
 
+@pytest.mark.parametrize("tier", ["critical", "standard"])
 @pytest.mark.parametrize("sample", [
     b"\xff",
     "malformed",
     "[]",
-    '{"window_n": 0, "ts": 999}',
-    '{"window_n": true, "ts": 999}',
-    '{"window_n": 100, "ts": 1001}',
-    '{"window_n": 100, "ts": "NaN"}',
-    '{"window_n": 100, "ts": "Infinity"}',
-    '{"window_n": 100, "ts": 20}',
+    '{"camera_id": 1, "window_n": 0, "ts": 999}',
+    '{"camera_id": 1, "window_n": true, "ts": 999}',
+    '{"camera_id": 1, "window_n": 100, "ts": 1001}',
+    '{"camera_id": 1, "window_n": 100, "ts": "NaN"}',
+    '{"camera_id": 1, "window_n": 100, "ts": "Infinity"}',
+    '{"camera_id": 1, "window_n": 100, "ts": 20}',
+    '{"camera_id": 2, "window_n": 100, "ts": 999}',
+    '{"camera_id": true, "window_n": 100, "ts": 999}',
+    '{"window_n": 100, "ts": 999}',
 ])
-def test_standard_coverage_does_not_clear_gaps_with_invalid_or_stale_frames(sample):
+def test_coverage_does_not_clear_gaps_with_invalid_or_stale_frames(tier, sample):
     r = FakeLastRunRedis({1: "30"}, samples={1: sample})
 
-    health = inference._standard_gap_health(r, [1], now=1000)
+    measure = getattr(inference, f"_{tier}_gap_health")
+    health = measure(r, [1], now=1000)
 
-    assert health["standard_camera_ids_overdue"] == [1]
-    assert health["standard_max_gap_seconds"] == 970.0
+    assert health[f"{tier}_camera_ids_overdue"] == [1]
+    assert health[f"{tier}_max_gap_seconds"] == 970.0
 
 
 @pytest.mark.parametrize(("shutdown_flag", "exit_code"), [
