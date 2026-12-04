@@ -32,6 +32,7 @@ from app.config import settings
 # retries. Was 120s, which expired between attempts once the backoff
 # crossed 2 minutes — operator saw "Streamer not yet attempting" again.
 HEALTH_TTL_SECONDS = 86400
+FRAME_TTL_SECONDS = 30
 
 
 _MERGE_HEALTH_LUA = """
@@ -67,12 +68,32 @@ def current_frame_timestamp(health: object, *, now: float) -> float | None:
     return timestamp if 0 < timestamp <= now else None
 
 
+def inference_frame_timestamp(raw_health: bytes | str | None, camera_id: int, *,
+                              now: float) -> float | None:
+    """Validate the timestamp and camera binding of a buffered inference frame."""
+    try:
+        health = json.loads(raw_health)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(health, dict):
+        return None
+    # Older streamers did not send camera_id. A supplied ID must match its key.
+    if "camera_id" in health and (
+        type(health["camera_id"]) is not int or health["camera_id"] != camera_id
+    ):
+        return None
+    timestamp = current_frame_timestamp(health, now=now)
+    if timestamp is None or now - timestamp > FRAME_TTL_SECONDS:
+        return None
+    return timestamp
+
+
 class FrameBuffer:
     def __init__(self, r: redis.Redis | None = None):
         self.r = r or _redis()
 
     # ----- write path (streamer) -----
-    def push_frame(self, camera_id: int, jpeg: bytes, *, ttl: int = 30) -> None:
+    def push_frame(self, camera_id: int, jpeg: bytes, *, ttl: int = FRAME_TTL_SECONDS) -> None:
         frame_at = time.time()
         metadata = f"{frame_at}:{sha256(jpeg).hexdigest()}"
         with self.r.pipeline(transaction=True) as pipe:
@@ -147,13 +168,9 @@ class FrameBuffer:
         jpeg, raw_health = self.r.mget([
             f"vg:frame:{camera_id}", f"vg:health:{camera_id}",
         ])
-        if not jpeg or not raw_health:
+        if not jpeg:
             return None
-        try:
-            health = json.loads(raw_health)
-        except (TypeError, ValueError):
-            return None
-        timestamp = current_frame_timestamp(health, now=time.time())
+        timestamp = inference_frame_timestamp(raw_health, camera_id, now=time.time())
         return (timestamp, jpeg) if timestamp is not None else None
 
     def health_many(self, camera_ids: list[int]) -> dict[int, dict]:

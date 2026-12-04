@@ -88,29 +88,40 @@ class FakeRedis:
         return True
 
 
-class FakePipeline:
-    def __init__(self, present: set[int], *, fail: bool = False):
+class FakeFreshnessRedis:
+    def __init__(self, present: set[int], *, reports=None, fail: bool = False):
         self.present = present
-        self.camera_ids: list[int] = []
+        self.reports = reports or {}
         self.fail = fail
+        self.commands: list[tuple[str, str]] = []
+        self.transaction = None
+
+    def pipeline(self, *, transaction: bool):
+        self.transaction = transaction
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
 
     def exists(self, key: str):
-        self.camera_ids.append(int(key.rsplit(":", 1)[-1]))
+        self.commands.append(("exists", key))
+        return self
+
+    def get(self, key: str):
+        self.commands.append(("get", key))
         return self
 
     def execute(self):
         if self.fail:
             raise RuntimeError("redis unavailable")
-        return [camera_id in self.present for camera_id in self.camera_ids]
-
-
-class FakeFreshnessRedis:
-    def __init__(self, present: set[int], *, fail: bool = False):
-        self.pipe = FakePipeline(present, fail=fail)
-
-    def pipeline(self, *, transaction: bool):
-        assert transaction is False
-        return self.pipe
+        results = []
+        for command, key in self.commands:
+            camera_id = int(key.rsplit(":", 1)[-1])
+            results.append(camera_id in self.present if command == "exists" else self.reports.get(camera_id))
+        return results
 
 
 class FakeReservationRedis:
@@ -397,15 +408,38 @@ def test_inference_queue_rejects_invalid_shard_count():
         inference._inference_queue(1, 0)
 
 
-def test_freshness_gate_only_schedules_cameras_with_live_frames():
-    r = FakeFreshnessRedis({2, 7})
+def test_freshness_gate_only_schedules_cameras_with_valid_buffered_frames(monkeypatch):
+    monkeypatch.setattr(inference.time, "time", lambda: 100.0)
+    camera_ids = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    r = FakeFreshnessRedis(set(camera_ids) - {1}, reports={
+        1: b'{"camera_id":1,"last_frame_at":99}',
+        2: b'{"camera_id":2,"last_frame_at":99}',
+        3: b'{"camera_id":2,"last_frame_at":99}',
+        4: b'{"camera_id":true,"last_frame_at":99}',
+        5: b'{"last_frame_at":101}',
+        6: b'{"last_frame_at":69}',
+        7: b'{"last_frame_at":"99"}',
+        8: b'{"last_frame_at":true}',
+        9: b'{malformed',
+    })
 
-    assert inference._camera_ids_with_fresh_frames(r, [1, 2, 7, 9]) == {2, 7}
-    assert r.pipe.camera_ids == [1, 2, 7, 9]
+    assert inference._camera_ids_with_fresh_frames(r, camera_ids) == {2, 7}
+    assert r.transaction is True
+    assert r.commands == [
+        command for camera_id in camera_ids
+        for command in [("exists", f"vg:frame:{camera_id}"), ("get", f"vg:health:{camera_id}")]
+    ]
 
 
 def test_freshness_check_returns_unknown_when_redis_check_fails():
     r = FakeFreshnessRedis(set(), fail=True)
+
+    assert inference._camera_ids_with_fresh_frames(r, [3, 4]) is None
+
+
+def test_freshness_check_returns_unknown_for_an_incomplete_observation(monkeypatch):
+    r = FakeFreshnessRedis({3})
+    monkeypatch.setattr(r, "execute", lambda: [True])
 
     assert inference._camera_ids_with_fresh_frames(r, [3, 4]) is None
 
@@ -873,6 +907,7 @@ def test_worker_shutdown_releases_camera_lease_after_current_poll(
 
     from app.ai import inference_worker
     from app.ai.env_config import HardwareEnv
+    from app.stream import frame_buffer
 
     camera_id = 7
     owner = "inference-task"
@@ -898,6 +933,7 @@ def test_worker_shutdown_releases_camera_lease_after_current_poll(
         inference_worker, "time",
         SimpleNamespace(time=lambda: 1.0, sleep=lambda _: None, perf_counter=lambda: 0.0),
     )
+    monkeypatch.setattr(frame_buffer, "time", inference_worker.time)
 
     # A second poll is a regression. Fail promptly on the unpatched loop.
     def poll_frame(_keys):

@@ -32,6 +32,7 @@ import redis
 
 from app.ai.perf_tracker import REDIS_KEY_FMT as PERF_KEY_FMT
 from app.config import settings
+from app.stream.frame_buffer import inference_frame_timestamp
 from app.tasks.celery_app import celery_app
 
 log = logging.getLogger(__name__)
@@ -191,34 +192,31 @@ def _inference_queue_names(shard_count: int | None = None) -> list[str]:
 def _camera_ids_with_fresh_frames(
     r: redis.Redis, camera_ids: list[int],
 ) -> set[int] | None:
-    """Return cameras with raw frames, or None when freshness is unknown.
-
-    A camera without ``vg:frame:{id}`` has no pixels to analyse. Scheduling
-    its two-minute task only occupies a scarce CPU worker while it polls an
-    empty buffer, delaying every live camera behind it. The streamer gives
-    raw-frame keys a 30-second TTL, so this is also a precise freshness gate.
-
-    The supervisor schedules all eligible cameras when the observation fails.
-    Coverage telemetry records the observation as unavailable.
-    """
+    """Return cameras with usable buffered frames, or None when Redis cannot be checked."""
     if not camera_ids:
         return set()
     try:
-        pipe = r.pipeline(transaction=False)
-        for camera_id in camera_ids:
-            pipe.exists(f"vg:frame:{camera_id}")
-        present = pipe.execute()
-        return {
-            camera_id
-            for camera_id, exists in zip(camera_ids, present)
-            if bool(exists)
-        }
+        # Use the same timestamp rules as the worker without fetching image bytes.
+        with r.pipeline(transaction=True) as pipe:
+            for camera_id in camera_ids:
+                pipe.exists(f"vg:frame:{camera_id}")
+                pipe.get(f"vg:health:{camera_id}")
+            samples = pipe.execute()
+        if len(samples) != 2 * len(camera_ids):
+            raise ValueError("incomplete Redis frame observations")
     except Exception as exc:
         log.warning(
             "supervise_all: frame-freshness check failed; scheduling all "
-            "AI-enabled cameras: %s", exc,
+            "AI-enabled cameras (%s)", type(exc).__name__,
         )
         return None
+
+    observed_at = time.time()
+    return {
+        camera_id
+        for camera_id, exists, raw_health in zip(camera_ids, samples[::2], samples[1::2])
+        if exists and inference_frame_timestamp(raw_health, camera_id, now=observed_at) is not None
+    }
 
 
 def _camera_is_latency_critical(camera) -> bool:

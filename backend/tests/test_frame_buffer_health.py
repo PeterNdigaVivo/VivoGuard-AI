@@ -76,7 +76,10 @@ def test_timestamped_read_requires_matching_frame_metadata(
     None, b"[]", b"{broken", b'{"last_frame_at":true}',
     b'{"last_frame_at":"NaN"}', b'{"last_frame_at":"Infinity"}',
     b'{"last_frame_at":"unknown"}', b'{"last_frame_at":0}',
-    b'{"last_frame_at":101}',
+    b'{"last_frame_at":101}', b'{"last_frame_at":69}',
+    b'{"camera_id":8,"last_frame_at":99}',
+    b'{"camera_id":"7","last_frame_at":99}',
+    b'{"camera_id":true,"last_frame_at":99}',
 ])
 def test_inference_timestamp_rejects_invalid_health_and_recovers(monkeypatch, invalid):
     redis_client = Mock()
@@ -91,6 +94,15 @@ def test_inference_timestamp_rejects_invalid_health_and_recovers(monkeypatch, in
     assert buffer.latest_inference_frame(7) == (98.5, jpeg)
     assert redis_client.mget.call_args_list == [call(["vg:frame:7", "vg:health:7"])] * 2
     redis_client.get.assert_not_called()
+
+
+def test_inference_accepts_current_metadata_from_that_camera(monkeypatch):
+    redis_client = Mock()
+    jpeg = b"synthetic raw JPEG"
+    redis_client.mget.return_value = [jpeg, b'{"camera_id":7,"last_frame_at":70}']
+    monkeypatch.setattr(frame_buffer, "time", SimpleNamespace(time=lambda: 100.0))
+
+    assert frame_buffer.FrameBuffer(redis_client).latest_inference_frame(7) == (70.0, jpeg)
 
 
 def test_health_many_skips_non_object_rows_and_keeps_camera_ids_aligned():
