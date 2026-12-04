@@ -130,7 +130,7 @@ _RELEASE_STALLED_PENDING_LUA = """
 if redis.call('get', KEYS[1]) ~= ARGV[1] then
   return 0
 end
-if redis.call('exists', KEYS[2]) == 1 then
+if redis.call('get', KEYS[2]) == ARGV[1] then
   return 0
 end
 local ttl = redis.call('ttl', KEYS[1])
@@ -141,7 +141,8 @@ return 0
 """
 
 _SWEEP_STALE_LUA = """
-if redis.call('exists', KEYS[2]) == 1 then
+local owner = redis.call('get', KEYS[1])
+if not owner or redis.call('get', KEYS[2]) == owner then
   return -1
 end
 local ttl = redis.call('ttl', KEYS[1])
@@ -563,9 +564,9 @@ def _repair_stalled_pending_reservations(
 
 
 def _sweep_stale_locks(r: redis.Redis) -> int:
-    """Clear expiring leases only while no worker heartbeat exists.
+    """Clear expiring leases without a claim from their current owner.
 
-    The heartbeat, TTL, and deletion must be checked together because a
+    Ownership, TTL, and deletion must be checked together because a
     worker can claim a reservation while the supervisor is sweeping.
     """
     cleared = 0
@@ -584,7 +585,7 @@ def _sweep_stale_locks(r: redis.Redis) -> int:
                 cleared += 1
                 log.warning(
                     "supervise_all: cleared stale lock cam=%s "
-                    "(no hb, ttl was %ss)", cam_id, ttl,
+                    "(no matching claim, ttl was %ss)", cam_id, ttl,
                 )
     except Exception as exc:
         # SET NX still works when the sweep is temporarily unavailable.

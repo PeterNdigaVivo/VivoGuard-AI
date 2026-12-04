@@ -1,9 +1,12 @@
 """Regression tests for restart-safe, backlog-safe inference reservations."""
 import json
+import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+from uuid import uuid4
 
 import pytest
+import redis
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -63,7 +66,7 @@ class FakeRedis:
         if script == inference._RELEASE_STALLED_PENDING_LUA:
             if self.values.get(lock) != task_id:
                 return 0
-            if heartbeat in self.values:
+            if self.values.get(heartbeat) == task_id:
                 return 0
             ttl = self.ttls.get(lock, -2)
             if ttl > int(ttls[0]) and ttl <= int(ttls[1]):
@@ -152,7 +155,7 @@ def test_stale_lock_sweep_rechecks_heartbeat_and_ttl_at_deletion():
         def scan_iter(self, *, match, count):
             assert match == "vg:inference-lock:*"
             assert count == 200
-            return iter(tuple(self.values))
+            return iter(tuple(key for key in self.values if key.startswith("vg:inference-lock:")))
 
         def eval(self, script, key_count, lock, heartbeat, max_ttl):
             assert script == inference._SWEEP_STALE_LUA
@@ -161,7 +164,7 @@ def test_stale_lock_sweep_rechecks_heartbeat_and_ttl_at_deletion():
             ttl = self.ttls[lock]
             if lock.endswith(":2"):
                 self.values[heartbeat] = self.values[lock]
-            if heartbeat in self.values or not 0 <= ttl <= max_ttl:
+            if self.values.get(heartbeat) == self.values.get(lock) or not 0 <= ttl <= max_ttl:
                 return -1
             self.values.pop(lock)
             return ttl
@@ -171,6 +174,8 @@ def test_stale_lock_sweep_rechecks_heartbeat_and_ttl_at_deletion():
         i: inference.LOCK_KEY_FMT.format(camera_id=i) for i in range(1, 6)
     }
     redis.values = {key: "task" for key in keys.values()}
+    stale_heartbeat = inference.HB_KEY_FMT.format(camera_id=3)
+    redis.values[stale_heartbeat] = "previous-task"
     redis.ttls = {
         keys[1]: 0, keys[2]: 10, keys[3]: 30, keys[4]: 31, keys[5]: -1,
     }
@@ -179,6 +184,50 @@ def test_stale_lock_sweep_rechecks_heartbeat_and_ttl_at_deletion():
     assert keys[1] not in redis.values and keys[3] not in redis.values
     assert all(keys[i] in redis.values for i in (2, 4, 5))
     assert inference.HB_KEY_FMT.format(camera_id=2) in redis.values
+    assert redis.values[stale_heartbeat] == "previous-task"
+
+
+@pytest.fixture
+def lease_broker():
+    socket = os.environ.get("VG_FRAME_BUFFER_TEST_SOCKET")
+    if socket:
+        with redis.Redis(unix_socket_path=socket, decode_responses=True) as client:
+            yield client
+    else:
+        pytest.importorskip("lupa")
+        fakeredis = pytest.importorskip("fakeredis")
+        with fakeredis.FakeRedis(decode_responses=True) as client:
+            yield client
+
+
+@pytest.mark.parametrize("mode", ["pending", "sweep"])
+@pytest.mark.parametrize(("claim", "cleared"), [("previous-task", True), ("current-task", False)])
+def test_lease_recovery_checks_heartbeat_ownership_atomically(lease_broker, mode, claim, cleared):
+    prefix = f"vg:test:inference-recovery:{uuid4()}"
+    lock = f"{prefix}:lock"
+    heartbeat = f"{prefix}:heartbeat"
+
+    try:
+        if mode == "pending":
+            maximum_ttl = inference.PENDING_LOCK_TTL - inference.CRITICAL_GAP_SLA_SECONDS
+            lease_broker.set(lock, "current-task", ex=maximum_ttl)
+            lease_broker.set(heartbeat, claim, ex=inference.HB_TTL)
+            released = bool(inference._release_pending_task(
+                lease_broker, lock=lock, heartbeat=heartbeat,
+                task_id="current-task", max_ttl=maximum_ttl,
+            ))
+        else:
+            maximum_ttl = inference.SWEEP_TTL_THRESHOLD_S
+            lease_broker.set(lock, "current-task", ex=maximum_ttl)
+            lease_broker.set(heartbeat, claim, ex=inference.HB_TTL)
+            released = lease_broker.eval(inference._SWEEP_STALE_LUA, 2, lock, heartbeat, maximum_ttl) >= 0
+
+        assert released is cleared
+        assert lease_broker.mget(lock, heartbeat) == [
+            None if cleared else "current-task", claim,
+        ]
+    finally:
+        lease_broker.delete(lock, heartbeat)
 
 
 def test_only_reserved_task_can_claim_and_claim_shortens_active_lease():
@@ -263,9 +312,13 @@ def test_stale_task_cannot_release_newer_task_keys():
     assert r.values == {}
 
 
-def test_repairs_overdue_critical_pending_reservation_after_sla():
+@pytest.mark.parametrize("old_claim", [None, "previous-task"])
+def test_repairs_overdue_critical_pending_reservation_after_sla(old_claim):
     r = FakeRedis()
     lock = inference.LOCK_KEY_FMT.format(camera_id=84)
+    heartbeat = inference.HB_KEY_FMT.format(camera_id=84)
+    if old_claim is not None:
+        r.values[heartbeat] = old_claim
     r.values[lock] = "lost-task"
     r.ttls[lock] = (
         inference.PENDING_LOCK_TTL
@@ -277,6 +330,7 @@ def test_repairs_overdue_critical_pending_reservation_after_sla():
         gap_sla_seconds=inference.CRITICAL_GAP_SLA_SECONDS, now=1000.0,
     ) == 1
     assert lock not in r.values
+    assert r.values.get(heartbeat) == old_claim
 
 
 def test_preserves_recent_or_started_critical_reservations():
