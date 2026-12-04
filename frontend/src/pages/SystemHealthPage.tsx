@@ -4,9 +4,17 @@ import { useEffect, useState } from 'react'
 import { api } from '@/api/client'
 import { Badge, Card, PageHeader } from '@/components/ui/Primitives'
 
+const inferenceInputLabels = {
+  fresh: 'Fresh',
+  missing: 'Missing',
+  unavailable: 'Unavailable',
+  disabled: 'Disabled',
+} as const
+
 interface CamHealth {
   camera_id: number; name: string; status: string
   configured_status: string
+  inference_input?: keyof typeof inferenceInputLabels
   fps: number | null; last_frame_at: number | null
   seconds_since_last_frame: number | null
   error: string | null; network_type: string
@@ -87,6 +95,7 @@ interface PerfReport {
 export default function SystemHealthPage() {
   const [data, setData] = useState<SystemHealth | null>(null)
   const [healthUnavailable, setHealthUnavailable] = useState(false)
+  const [onlyMissingInput, setOnlyMissingInput] = useState(false)
   const [perf, setPerf] = useState<PerfReport | null>(null)
   const [capacity, setCapacity] = useState<CapacityAcceptance | null>(null)
   useEffect(() => {
@@ -134,6 +143,8 @@ export default function SystemHealthPage() {
     </div>
   )
 
+  const missingInput = data.cameras.filter(camera => camera.inference_input === 'missing')
+  const cameraRows = onlyMissingInput ? missingInput : data.cameras
   const usedPct = data.disk_total_gb ? Math.round(data.disk_used_gb / data.disk_total_gb * 100) : 0
   const duration = (seconds: number | null) => {
     if (seconds == null) return '—'
@@ -415,13 +426,26 @@ export default function SystemHealthPage() {
         )}
       </Card>
 
-      <Card className="dark:bg-slate-900 dark:border-slate-800">
+      <Card className="overflow-x-auto dark:bg-slate-900 dark:border-slate-800">
+        {(onlyMissingInput || missingInput.length > 0) && (
+          <div className="p-3">
+            <label className="inline-flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={onlyMissingInput}
+                onChange={event => setOnlyMissingInput(event.target.checked)}
+              />
+              Only cameras missing inference input
+            </label>
+          </div>
+        )}
         <table className="w-full text-sm">
           <thead className="bg-slate-50 text-slate-600 dark:bg-slate-800 dark:text-slate-200">
             <tr>
               <th className="text-left p-3">Camera</th>
               <th className="text-left p-3">Status</th>
               <th className="text-left p-3">Configured</th>
+              <th className="text-left p-3">Inference input</th>
               <th className="text-left p-3">FPS</th>
               <th className="text-left p-3">Network</th>
               <th className="text-left p-3">Last frame</th>
@@ -429,7 +453,7 @@ export default function SystemHealthPage() {
             </tr>
           </thead>
           <tbody>
-            {data.cameras.map(c => (
+            {cameraRows.map(c => (
               <tr key={c.camera_id} className="border-t dark:border-slate-800">
                 <td className="p-3">{c.name}</td>
                 <td className="p-3">
@@ -438,6 +462,11 @@ export default function SystemHealthPage() {
                   </Badge>
                 </td>
                 <td className="p-3 text-xs text-slate-500 dark:text-slate-400">{c.configured_status}</td>
+                <td className="p-3">
+                  <Badge color={c.inference_input === 'missing' ? 'amber' : 'slate'}>
+                    {inferenceInputLabels[c.inference_input ?? 'unavailable']}
+                  </Badge>
+                </td>
                 <td className="p-3">{c.fps ? c.fps.toFixed(1) : '—'}</td>
                 <td className="p-3 uppercase text-xs">{c.network_type}</td>
                 <td className="p-3 text-xs text-slate-500 dark:text-slate-400">
@@ -446,8 +475,12 @@ export default function SystemHealthPage() {
                 <td className="p-3 text-red-600 dark:text-red-400 text-xs">{c.error}</td>
               </tr>
             ))}
-            {!data.cameras.length && (
-              <tr><td colSpan={7} className="p-6 text-center text-slate-500 dark:text-slate-300">No cameras configured.</td></tr>
+            {cameraRows.length === 0 && (
+              <tr>
+                <td colSpan={8} className="p-6 text-center text-slate-500 dark:text-slate-300">
+                  {onlyMissingInput ? 'No cameras currently reported as missing input.' : 'No cameras configured.'}
+                </td>
+              </tr>
             )}
           </tbody>
         </table>

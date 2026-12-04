@@ -58,6 +58,30 @@ def _coverage_count(pipeline: dict, field: str) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+def _inference_inputs_by_camera(pipeline: dict | None) -> dict[int, str]:
+    """Use only exact camera membership from a single, reconciled heartbeat."""
+    if pipeline is None:
+        return {}
+    fresh = pipeline.get("fresh_camera_ids")
+    missing = pipeline.get("camera_ids_without_frames")
+    total = _coverage_count(pipeline, "cameras_total")
+    if (
+        not isinstance(fresh, list)
+        or not isinstance(missing, list)
+        or len(fresh) != _coverage_count(pipeline, "cameras_fresh")
+        or len(missing) != _coverage_count(pipeline, "cameras_without_frames")
+        or len(fresh) + len(missing) != total
+    ):
+        return {}
+
+    camera_ids = fresh + missing
+    if any(type(camera_id) is not int or camera_id <= 0 for camera_id in camera_ids):
+        return {}
+    if len(set(camera_ids)) != total:
+        return {}
+    return dict.fromkeys(fresh, "fresh") | dict.fromkeys(missing, "missing")
+
+
 def _proof_of_life_state(pipeline: dict | None, *, now: float) -> str:
     """Classify monitoring liveness without treating a quiet store as failed."""
     age = _pipeline_age_seconds(pipeline, now=now)
@@ -334,6 +358,13 @@ def system_health(db: Session = Depends(get_db), _u=Depends(get_current_user)):
     cameras = db.query(Camera).filter(Camera.is_deleted.is_(False)).all()
     health_by_camera = fb.health_many([c.id for c in cameras])
     now = time.time()
+
+    inference_pipeline = _decode_inference_pipeline(fb.r.get("vg:inference:health"))
+    pipeline_age = _pipeline_age_seconds(inference_pipeline, now=time.time())
+    if pipeline_age is None or pipeline_age > INFERENCE_HEARTBEAT_MAX_AGE_SECONDS:
+        inference_pipeline = None
+    input_by_camera = _inference_inputs_by_camera(inference_pipeline)
+
     cam_health = []
     for c in cameras:
         h = health_by_camera.get(c.id, {})
@@ -348,6 +379,7 @@ def system_health(db: Session = Depends(get_db), _u=Depends(get_current_user)):
             "name":      c.name,
             "status":    runtime_status,
             "configured_status": c.status,
+            "inference_input": input_by_camera.get(c.id, "unavailable") if c.ai_enabled else "disabled",
             "fps":       _finite_metric(h.get("fps")),
             "last_frame_at": _current_timestamp(h.get("last_frame_at"), now=now),
             "seconds_since_last_frame": frame_age,
@@ -379,10 +411,6 @@ def system_health(db: Session = Depends(get_db), _u=Depends(get_current_user)):
                         .filter(Alert.created_at >= datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0))
                         .scalar() or 0)
 
-    inference_pipeline = _decode_inference_pipeline(fb.r.get("vg:inference:health"))
-    pipeline_age = _pipeline_age_seconds(inference_pipeline, now=time.time())
-    if pipeline_age is None or pipeline_age > INFERENCE_HEARTBEAT_MAX_AGE_SECONDS:
-        inference_pipeline = None
     inference_batch_shadow = _decode_inference_pipeline(
         fb.r.get("vg:inference:batch-shadow-health"),
     )

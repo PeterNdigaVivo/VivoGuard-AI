@@ -573,6 +573,7 @@ def test_supervisor_excludes_deleted_ai_enabled_cameras(monkeypatch):
 
 @pytest.mark.parametrize(("observed", "scheduled", "missing"), [
     ({1, 3, 4}, [1, 3, 4], (1, 0)),
+    ({1, 2, 3, 4}, [1, 2, 3, 4], (0, 0)),
     (set(), [], (2, 2)),
     (None, [1, 2, 3, 4], None),
 ])
@@ -615,6 +616,9 @@ def test_supervisor_reports_missing_feed_counts_by_priority(
     assert actual == (missing if missing is not None else (None, None))
     assert health["cameras_fresh"] == (len(observed) if observed is not None else None)
     assert health["fresh_camera_ids"] == sorted(observed or set())
+    assert health["camera_ids_without_frames"] == (
+        sorted({1, 2, 3, 4} - observed) if observed is not None else None
+    )
     assert health["cameras_without_frames"] == (sum(missing) if missing is not None else None)
     if observed is not None:
         assert health["critical_cameras_total"] == len(observed & {1, 2})

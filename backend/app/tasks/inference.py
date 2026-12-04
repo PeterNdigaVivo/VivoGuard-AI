@@ -675,6 +675,7 @@ def _write_health(r: redis.Redis, *,
                   cameras_enqueued: int,
                   cameras_already_running: int, stale_cleared: int,
                   fresh_camera_ids: list[int] | None = None,
+                  camera_ids_without_frames: set[int] | None = None,
                   reservation_health: dict | None = None) -> None:
     """Heartbeat for the inference pipeline. The
     alerting.inference_pipeline_health_check beat task fires URGENT
@@ -685,6 +686,9 @@ def _write_health(r: redis.Redis, *,
             "cameras_total":           cameras_total,
             "cameras_fresh":           cameras_fresh,
             "fresh_camera_ids":        sorted(fresh_camera_ids or []),
+            "camera_ids_without_frames": (
+                sorted(camera_ids_without_frames) if camera_ids_without_frames is not None else None
+            ),
             "cameras_without_frames": (
                 max(0, cameras_total - cameras_fresh) if cameras_fresh is not None else None
             ),
@@ -731,7 +735,9 @@ def supervise_all() -> None:
             .filter(Camera.ai_enabled.is_(True), Camera.is_deleted.is_(False))
             .all()
         )
-    fresh_ids = _camera_ids_with_fresh_frames(r, [int(cam.id) for cam in cams])
+    camera_ids = [int(cam.id) for cam in cams]
+    fresh_ids = _camera_ids_with_fresh_frames(r, camera_ids)
+    missing_ids = set(camera_ids) - fresh_ids if fresh_ids is not None else None
     schedulable = cams if fresh_ids is None else [
         cam for cam in cams if int(cam.id) in fresh_ids
     ]
@@ -807,11 +813,11 @@ def supervise_all() -> None:
     )
     reservation_health.update(_critical_gap_health(r, critical_ids))
     reservation_health.update(_standard_gap_health(r, standard_ids))
-    if fresh_ids is None:
+    if missing_ids is None:
         critical_without_frames = standard_without_frames = None
     else:
-        critical_without_frames = len(configured_critical_ids - fresh_ids)
-        standard_without_frames = len(cams) - len(schedulable) - critical_without_frames
+        critical_without_frames = len(configured_critical_ids & missing_ids)
+        standard_without_frames = len(missing_ids) - critical_without_frames
     reservation_health.update(
         critical_cameras_without_frames=critical_without_frames,
         standard_cameras_without_frames=standard_without_frames,
@@ -827,6 +833,7 @@ def supervise_all() -> None:
                   cameras_already_running=len(skipped),
                   stale_cleared=stale_cleared,
                   fresh_camera_ids=list(fresh_ids or set()),
+                  camera_ids_without_frames=missing_ids,
                   reservation_health=reservation_health)
 
 

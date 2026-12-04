@@ -296,7 +296,7 @@ def test_stream_health_redacts_stored_diagnostic(monkeypatch):
 def test_system_health_redacts_diagnostics_from_either_source(monkeypatch, source):
     error = "HTTP timeout https://camera.example/snapshot?token=demo-token&mode=still"
     camera = SimpleNamespace(
-        id=1, name="Camera", status="offline", network_type="lan",
+        id=1, name="Camera", status="offline", network_type="lan", ai_enabled=True,
         last_error=error if source == "database" else None,
     )
     fb = Mock()
@@ -333,7 +333,8 @@ def test_system_health_keeps_valid_camera_when_another_has_a_non_object_heartbea
     db = Mock()
     db.query.return_value.filter.return_value.all.return_value = [
         SimpleNamespace(
-            id=camera_id, name="Camera", status="online", network_type="lan", last_error=None,
+            id=camera_id, name="Camera", status="online", network_type="lan",
+            last_error=None, ai_enabled=True,
         )
         for camera_id in (1, 2)
     ]
@@ -490,3 +491,52 @@ def test_system_health_only_returns_current_inference_coverage(monkeypatch, time
     snapshot = system_health(db=db, _u=None)
 
     assert snapshot["inference_pipeline"] == (pipeline if is_current else None)
+
+
+@pytest.mark.parametrize(("changes", "expected_input"), [
+    ({}, ("fresh", "missing")),
+    ({"fresh_camera_ids": [], "camera_ids_without_frames": [1, 2],
+      "cameras_fresh": 0, "cameras_without_frames": 2}, ("missing", "missing")),
+    ({"last_run_ts": 879}, ("unavailable", "unavailable")),
+    ({"camera_ids_without_frames": None}, ("unavailable", "unavailable")),
+    ({"camera_ids_without_frames": [1]}, ("unavailable", "unavailable")),
+    ({"fresh_camera_ids": [True]}, ("unavailable", "unavailable")),
+    ({"cameras_total": 3}, ("unavailable", "unavailable")),
+    ({"cameras_without_frames": True}, ("unavailable", "unavailable")),
+])
+def test_system_health_reports_inference_input_from_one_snapshot(monkeypatch, changes, expected_input):
+    pipeline = {
+        "last_run_ts": 990,
+        "cameras_total": 2,
+        "cameras_fresh": 1,
+        "cameras_without_frames": 1,
+        "fresh_camera_ids": [1],
+        "camera_ids_without_frames": [2],
+        **changes,
+    }
+    frame_buffer = Mock()
+    frame_buffer.health_many.return_value = {2: {"last_frame_at": 998, "fps": 2}}
+    frame_buffer.r.mget.side_effect = lambda keys: [None] * len(keys)
+    frame_buffer.r.get.side_effect = {"vg:inference:health": json.dumps(pipeline)}.get
+    monkeypatch.setattr("app.api.system.FrameBuffer", lambda: frame_buffer)
+    monkeypatch.setattr("app.api.system.time.time", lambda: 1000)
+    monkeypatch.setattr("app.api.system.shutil.disk_usage", lambda _path: SimpleNamespace(
+        total=100, used=10, free=90,
+    ))
+    monkeypatch.setitem(sys.modules, "torch", None)
+    db = Mock()
+    db.query.return_value.filter.return_value.all.return_value = [
+        SimpleNamespace(
+            id=camera_id, name="Synthetic Camera", status="online", network_type="lan",
+            last_error=None, ai_enabled=camera_id != 4,
+        )
+        for camera_id in (1, 2, 3, 4)
+    ]
+    db.query.return_value.filter.return_value.scalar.return_value = 0
+
+    snapshot = system_health(db=db, _u=None)
+
+    assert tuple(row["inference_input"] for row in snapshot["cameras"]) == (
+        *expected_input, "unavailable", "disabled",
+    )
+    assert snapshot["cameras"][1]["status"] == "online"
