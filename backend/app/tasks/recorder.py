@@ -1314,6 +1314,7 @@ def _pending_alert_clip_rows(db, since: datetime, *, limit: int = 1000):
         .join(RecordingClip, RecordingClip.camera_id == DetectionEvent.camera_id)
         .where(
             Alert.created_at >= since,
+            DetectionEvent.detection_type != "camera_offline",
             _source_recording_at(DetectionEvent.timestamp),
             _missing_alert_clip_path(),
             ~_alert_clip_retention_expired(_alert_clip_retention_cutoff()),

@@ -266,7 +266,7 @@ _PLAIN_TITLES: dict[str, str] = {
     "queue_length":       "Long Queue at Checkout",
     "staff_present":      "Counter Left Unattended",
     "abandoned_object":   "Unattended Item Found",
-    "camera_offline":     "Camera Not Working",
+    "camera_offline":     "Camera Feed Unavailable",
     "loitering":          "Person Lingering in One Area",
     "weapon":             "Weapon Detected — Call Security",
     "weapon_brandished":  "Weapon Detected — Call Security",
@@ -947,6 +947,8 @@ def _body(event: DetectionEvent, zone: Zone | None, store=None) -> str:
             f"assist if needed."
         )
 
+    if dt == "camera_offline":
+        return extra.get("message") or "VivoGuard is not receiving fresh frames from this camera."
     return "Review the footage and decide whether to confirm or dismiss."
 
 

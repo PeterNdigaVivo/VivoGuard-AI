@@ -8,8 +8,9 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+from app.api.alerts import get_alert
 from app.database import Base
-from app.models import Camera, Store
+from app.models import Alert, Camera, DetectionEvent, Store
 from app.stream.frame_buffer import FrameBuffer
 from app.tasks import alerting
 
@@ -42,15 +43,18 @@ def monitoring(monkeypatch):
 
         monkeypatch.setattr("app.database.SessionLocal", lambda: nullcontext(db))
         monkeypatch.setattr(alerting, "is_store_open", lambda store, _now: store.id == opened.id)
+        clock = SimpleNamespace(now=NOW)
         monkeypatch.setattr(alerting, "datetime", SimpleNamespace(
-            now=lambda _tz: NOW, fromtimestamp=datetime.fromtimestamp,
+            now=lambda _tz: clock.now, fromtimestamp=datetime.fromtimestamp,
         ))
         broker = Mock()
         fresh_id, stale_id = cameras["fresh"].id, cameras["stale"].id
         fresh_start = f"vg:cam_offline:start:{fresh_id}"
         fresh_sent = f"vg:cam_offline:sent:{fresh_id}"
         stale_sent = f"vg:cam_offline:sent:{stale_id}"
-        states = {fresh_start: "latched", fresh_sent: "sent", f"vg:cam_offline:start:{stale_id}": "latched"}
+        stale_start = f"vg:cam_offline:start:{stale_id}"
+        episode = str(int((NOW - timedelta(minutes=1)).timestamp()))
+        states = {fresh_start: episode, fresh_sent: "1", stale_start: episode, stale_sent: "1"}
         broker.get.side_effect = states.get
         broker.set.side_effect = lambda key, value, **_kwargs: states.__setitem__(key, value)
         broker.delete.side_effect = lambda *keys: [states.pop(key, None) for key in keys]
@@ -64,9 +68,10 @@ def monitoring(monkeypatch):
         })
         monkeypatch.setattr(FrameBuffer, "health_many", read_health)
         yield SimpleNamespace(
-            broker=broker, send=send, read_health=read_health, states=states,
+            broker=broker, send=send, read_health=read_health, states=states, db=db,
             fresh_id=fresh_id, stale_id=stale_id,
             fresh_start=fresh_start, fresh_sent=fresh_sent, stale_sent=stale_sent,
+            stale_start=stale_start, episode=episode, clock=clock,
         )
 
 
@@ -80,12 +85,65 @@ def test_camera_outage_notice_uses_live_frames_and_preserves_dedup(monitoring):
     ]
     assert monitoring.fresh_start not in monitoring.states
     assert monitoring.fresh_sent not in monitoring.states
-    monitoring.send.assert_called_once()
-    _, body = monitoring.send.call_args.args
-    assert "stale at Open test store" in body
-    assert "10:54 UTC" in body
-    assert "uptime" not in body
+    monitoring.send.assert_not_called()
+    event = monitoring.db.query(DetectionEvent).one()
+    alert = monitoring.db.query(Alert).one()
+    assert event.camera_id == monitoring.stale_id
+    assert event.detection_type == "camera_offline"
+    assert event.extra["outage_started_at"] == monitoring.episode
+    assert event.extra["last_frame_at"] == (NOW - timedelta(minutes=6)).timestamp()
+    assert "10:54 UTC" in event.extra["message"]
+    assert event.thumbnail_path is None
+    assert alert.event_id == event.id
+    assert alert.status == "new"
+    assert alert.training_eligible is False
+    assert monitoring.states[monitoring.stale_sent] == monitoring.episode
+
+    detail = get_alert(alert.id, db=monitoring.db, _u=None)
+    assert detail.plain_title == "Camera Feed Unavailable"
+    assert detail.body == event.extra["message"]
+
+
+def test_camera_outage_retry_and_recovery_do_not_duplicate_or_resolve_alerts(monitoring):
+    alerting.camera_health_check.run()
+    monitoring.states.pop(monitoring.stale_sent)
+    alerting.camera_health_check.run()
+    assert monitoring.db.query(Alert).count() == 1
+    assert monitoring.states[monitoring.stale_sent] == monitoring.episode
+
+    monitoring.read_health.return_value[monitoring.stale_id] = {"last_frame_at": NOW.timestamp()}
+    alerting.camera_health_check.run()
+    assert monitoring.stale_start not in monitoring.states
+    assert monitoring.stale_sent not in monitoring.states
+    assert monitoring.db.query(Alert).one().status == "new"
+
+    monitoring.clock.now = NOW + timedelta(minutes=10)
+    monitoring.read_health.return_value[monitoring.fresh_id] = {
+        "last_frame_at": monitoring.clock.now.timestamp(),
+    }
+    alerting.camera_health_check.run()
+    assert monitoring.db.query(Alert).count() == 1
+    monitoring.clock.now += timedelta(minutes=1)
+    alerting.camera_health_check.run()
+    events = monitoring.db.query(DetectionEvent).filter_by(camera_id=monitoring.stale_id).all()
+    assert len(events) == 2
+    assert len({event.extra["outage_started_at"] for event in events}) == 2
+    monitoring.send.assert_not_called()
+
+
+def test_camera_outage_commit_failure_leaves_notice_pending(monitoring, monkeypatch):
+    real_commit = monitoring.db.commit
+    monkeypatch.setattr(monitoring.db, "commit", Mock(side_effect=RuntimeError("synthetic persistence failure")))
+
+    with pytest.raises(RuntimeError):
+        alerting.camera_health_check.run()
+    monitoring.db.rollback()
     assert monitoring.states[monitoring.stale_sent] == "1"
+
+    monkeypatch.setattr(monitoring.db, "commit", real_commit)
+    alerting.camera_health_check.run()
+    assert monitoring.db.query(Alert).count() == 1
+    assert monitoring.states[monitoring.stale_sent] == monitoring.episode
 
 
 def test_camera_health_preserves_alert_state_when_redis_telemetry_is_unavailable(monitoring):

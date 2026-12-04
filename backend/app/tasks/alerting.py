@@ -37,7 +37,7 @@ QUEUE_DEDUP_TTL_SECONDS = 600   # one WhatsApp per zone per 10 min
 
 # Camera-health thresholds.
 CAMERA_OFFLINE_THRESHOLD_SECONDS = 5 * 60      # > 5 min
-CAMERA_HEALTH_DEDUP_TTL_SECONDS  = 30 * 60     # one nudge per camera / 30 min
+CAMERA_HEALTH_STATE_TTL_SECONDS = 24 * 3600
 
 
 def _redis():
@@ -540,9 +540,9 @@ def prune_checkout_snapshots() -> None:
 
 @celery_app.task(name="alerting.camera_health_check", ignore_result=True)
 def camera_health_check() -> None:
-    """Notify when an in-hours camera feed has no recent frame."""
+    """Create one dashboard alert for a sustained in-hours feed outage."""
     from app.database import SessionLocal
-    from app.models import Camera, Store
+    from app.models import Alert, Camera, DetectionEvent, Store
 
     r = _redis()
     now = datetime.now(timezone.utc)
@@ -573,22 +573,52 @@ def camera_health_check() -> None:
                 r.delete(start_key, sent_key)
                 continue
 
-            if not r.get(start_key):
-                # Give the feed another poll before notifying.
-                r.set(start_key, str(int(observed_at)), ex=24 * 3600)
+            episode = r.get(start_key)
+            if not episode:
+                # Use the first observation even if multiple polls overlap.
+                r.set(start_key, str(int(observed_at)), nx=True, ex=CAMERA_HEALTH_STATE_TTL_SECONDS)
                 continue
-            if r.get(sent_key):
+            r.expire(start_key, CAMERA_HEALTH_STATE_TTL_SECONDS)
+            if r.get(sent_key) == episode:
                 continue
 
-            if frame_at is None:
+            # Serialize writes for this camera and recover from a missed Redis
+            # acknowledgement after the dashboard alert has already committed.
+            current = db.get(Camera, camera.id, populate_existing=True, with_for_update=True)
+            if (
+                current is None or current.is_deleted or not current.ai_enabled
+                or current.store_id != store.id or r.get(start_key) != episode
+            ):
+                db.rollback()
+                continue
+            existing = (db.query(Alert.id)
+                        .join(DetectionEvent, DetectionEvent.id == Alert.event_id)
+                        .filter(
+                            DetectionEvent.camera_id == current.id,
+                            DetectionEvent.detection_type == "camera_offline",
+                            DetectionEvent.extra["outage_started_at"].as_string() == episode,
+                        ).first())
+            if existing is None:
                 detail = "No recent frame observed."
-            else:
-                last_frame = datetime.fromtimestamp(frame_at, tz=timezone.utc).strftime("%H:%M UTC")
-                detail = f"Last frame at {last_frame}."
-            body = f"⚠️ Camera feed unavailable: {camera.name} at {store.name}. {detail}"
-            sent = _send_whatsapp(_dashboard_recipients(), body)
-            log.info("camera health: camera=%s missing frames (%d notices sent)", camera.id, sent)
-            r.set(sent_key, "1", ex=CAMERA_HEALTH_DEDUP_TTL_SECONDS)
+                if frame_at is not None:
+                    last_frame = datetime.fromtimestamp(frame_at, tz=timezone.utc).strftime("%H:%M UTC")
+                    detail = f"Last frame at {last_frame}."
+                _create_info_alert(
+                    db, camera_id=current.id, zone_id=None, store_id=store.id,
+                    detection_type="camera_offline", cls="camera_offline",
+                    extra={
+                        "priority": "attention",
+                        "rule": "camera_offline",
+                        "store_id": store.id,
+                        "outage_started_at": episode,
+                        "last_frame_at": frame_at,
+                        "message": f"VivoGuard is not receiving fresh frames from this camera. {detail}",
+                    },
+                    capture_snapshot=False,
+                    training_eligible=False,
+                )
+            db.commit()
+            r.set(sent_key, episode, ex=CAMERA_HEALTH_STATE_TTL_SECONDS)
 
 
 # ---- Uniform-violation manager notification ---------------------------
@@ -911,7 +941,8 @@ def _create_info_alert(db, *, camera_id: int, zone_id: int | None,
                         store_id: int | None, detection_type: str,
                         cls: str, extra: dict,
                         capture_snapshot: bool = True,
-                        thumbnail_path: str | None = None):
+                        thumbnail_path: str | None = None,
+                        training_eligible: bool = True):
     """Write a DetectionEvent + Alert row directly (no detector frame
     needed). Used by the sales-floor heartbeat.
 
@@ -942,7 +973,7 @@ def _create_info_alert(db, *, camera_id: int, zone_id: int | None,
         thumbnail_path=thumb_path,
     )
     db.add(rec); db.flush()
-    alert = Alert(event_id=rec.id, status="new")
+    alert = Alert(event_id=rec.id, status="new", training_eligible=training_eligible)
     db.add(alert); db.flush()
     from app.services.alert_quality import apply_quality_control
     apply_quality_control(db, alert, rec)

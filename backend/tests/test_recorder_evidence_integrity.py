@@ -265,14 +265,20 @@ def test_pending_clip_batch_excludes_completed_work_and_unusable_sources(
         bbox_json=[0, 0, 1, 1], timestamp=now - timedelta(minutes=10),
         extra={},
     )
-    db.add_all([completed_event, missing_event]); db.flush()
+    outage_event = DetectionEvent(
+        camera_id=camera.id, detection_type="camera_offline", confidence=1,
+        bbox_json=[0, 0, 1, 1], timestamp=now - timedelta(minutes=15),
+        extra={"rule": "camera_offline"},
+    )
+    db.add_all([completed_event, missing_event, outage_event]); db.flush()
     completed_alert = Alert(
         event_id=completed_event.id, created_at=now,
     )
     missing_alert = Alert(
         event_id=missing_event.id, created_at=now - timedelta(minutes=10),
     )
-    db.add_all([completed_alert, missing_alert]); db.commit()
+    outage_alert = Alert(event_id=outage_event.id, created_at=outage_event.timestamp)
+    db.add_all([completed_alert, missing_alert, outage_alert]); db.commit()
 
     rows = _pending_alert_clip_rows(
         db, now - timedelta(hours=2), limit=1,
