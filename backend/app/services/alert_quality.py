@@ -8,11 +8,12 @@ from math import sqrt
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.models import (
     Alert, AlertQualityControl, AlertReviewDecision, AssuranceCase, Camera,
     DetectionEvent, EvidenceManifest, RecordingClip, Store,
 )
-from app.utils.evidence_files import evidence_file_available
+from app.utils.evidence_files import alert_clip_file
 
 MIN_REVIEWED_SAMPLES = 20
 ROLLING_SAMPLE_SIZE = 50
@@ -294,19 +295,22 @@ def quality_scorecards(db: Session, *, days: int = 7) -> list[dict]:
             reviewed >= TARGET_MIN_REVIEWED
             and lower_bound is not None
             and lower_bound >= TARGET_PRECISION)
-        # Recorder paths can be stored in either the column or legacy extra.
         clips = 0
         clip_eligible = 0
         clip_ineligible = 0
         clip_unknown = 0
         for alert, event in samples:
-            clip_path = event.clip_path or (event.extra or {}).get("alert_clip_path")
+            references = (event.clip_path, (event.extra or {}).get("alert_clip_path"))
             manifest = manifests.get(alert.id)
             eligibility = manifest.clip_eligible if manifest else None
-            # Keep references to missing or pruned clips in the denominator.
-            if isinstance(clip_path, str) and clip_path:
+            # Referenced evidence stays in the SLA denominator even when
+            # its file is gone or the alert player cannot use it.
+            if any(isinstance(path, str) and path for path in references):
                 eligibility = True
-                if evidence_file_available(clip_path):
+                if alert_clip_file(
+                    event, alert_id=alert.id, recordings_dir=settings.recordings_dir,
+                    verify_digest=False,
+                ) is not None:
                     clips += 1
             elif eligibility is None and event.timestamp is not None:
                 event_at = (event.timestamp.replace(tzinfo=timezone.utc)
@@ -379,8 +383,11 @@ def quality_scorecards(db: Session, *, days: int = 7) -> list[dict]:
             "clip_availability_rate": (
                 clips / clip_eligible if clip_eligible else None),
             "clip_availability_limitation": (
-                None if not clip_unknown else
-                "Alerts with unknown clip eligibility are excluded from the evidence-SLA denominator."),
+                "The scorecard checks alert ownership, event timing and file presence. "
+                "Playback verifies recorded checksums."
+                + (" Alerts with unknown clip eligibility are excluded from the evidence-SLA denominator."
+                   if clip_unknown else "")
+            ),
             "multi_reviewer_alerts": len(multi_review),
             "reviewer_agreement": (agreements / len(multi_review)
                                    if multi_review else None),

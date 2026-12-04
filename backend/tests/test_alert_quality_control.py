@@ -369,12 +369,14 @@ def test_release_is_evidence_gated_but_force_is_attributed(db):
     assert released.changed_by == "admin@vivo"
 
 
-def test_scorecard_is_honest_about_precision_recall_and_agreement(db, tmp_path):
+def test_scorecard_is_honest_about_precision_recall_and_agreement(db, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
     cam = _camera(db)
-    _, event = _alert(db, cam, "confirmed")
-    clip = tmp_path / "clip.mp4"
+    alert, event = _alert(db, cam, "confirmed")
+    clip = tmp_path / "alert_clips" / f"{alert.id}.mp4"
+    clip.parent.mkdir()
     clip.write_bytes(b"test evidence")
-    event.clip_path = str(clip)
+    event.extra = {"alert_clip_path": str(clip)}
     _alert(db, cam, "dismissed")
     _alert(db, cam, "new")
     cards = quality_scorecards(db)
@@ -393,14 +395,16 @@ def test_scorecard_is_honest_about_precision_recall_and_agreement(db, tmp_path):
     assert card["clip_ineligible_alerts"] == 2
     assert card["clip_eligibility_unknown"] == 0
     assert card["clip_availability_rate"] == 1.0
-    assert card["clip_availability_limitation"] is None
+    assert "checksums" in card["clip_availability_limitation"]
     assert card["reviewer_agreement"] is None
 
 
-def test_scorecard_counts_legacy_extra_clip_path(db, tmp_path):
+def test_scorecard_counts_legacy_alert_owned_clip_without_a_digest(db, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
     cam = _camera(db)
-    _alert_row, event = _alert(db, cam, "confirmed")
-    clip = tmp_path / "incident.mp4"
+    alert, event = _alert(db, cam, "confirmed")
+    clip = tmp_path / "alert_clips" / f"{alert.id}.mp4"
+    clip.parent.mkdir()
     clip.write_bytes(b"test evidence")
     event.extra = {"alert_clip_path": str(clip)}
     db.commit()
@@ -411,11 +415,47 @@ def test_scorecard_counts_legacy_extra_clip_path(db, tmp_path):
     assert card["clip_availability_rate"] == 1.0
 
 
-@pytest.mark.parametrize("storage", ["missing", "empty", "directory"])
-def test_unusable_clip_reference_stays_in_denominator(db, tmp_path, storage):
+@pytest.mark.parametrize("source", ["another_alert", "outside", "legacy_column", "wrong_event_time"])
+def test_scorecard_retains_unplayable_references_only_in_denominator(db, tmp_path, monkeypatch, source):
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
     cam = _camera(db)
-    _, event = _alert(db, cam, "confirmed")
-    clip = tmp_path / "incident.mp4"
+    alert, event = _alert(db, cam, "confirmed")
+    clip_dir = tmp_path / "alert_clips"
+    clip_dir.mkdir()
+    clip = clip_dir / f"{alert.id}.mp4"
+    if source == "another_alert":
+        clip = clip_dir / f"{alert.id + 1}.mp4"
+    elif source == "outside":
+        clip = tmp_path / clip.name
+    clip.write_bytes(b"test evidence")
+    if source == "legacy_column":
+        event.clip_path = str(clip)
+    else:
+        event.extra = {"alert_clip_path": str(clip)}
+    if source == "wrong_event_time":
+        event.detection_type = "shop_open_close"
+        event.extra = {
+            **event.extra,
+            "rule": "shop_opened_late",
+            "opened_at_iso": (event.timestamp - timedelta(minutes=5)).isoformat(),
+            "alert_clip_event_timestamp": event.timestamp.isoformat(),
+        }
+    db.commit()
+
+    assert get_alert(alert.id, db=db, _u=None).clip_url is None
+    card = quality_scorecards(db)[0]
+    assert card["incident_clips_available"] == 0
+    assert card["clip_eligible_alerts"] == 1
+    assert card["clip_availability_rate"] == 0.0
+
+
+@pytest.mark.parametrize("storage", ["missing", "empty", "directory"])
+def test_unusable_clip_reference_stays_in_denominator(db, tmp_path, monkeypatch, storage):
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
+    cam = _camera(db)
+    alert, event = _alert(db, cam, "confirmed")
+    clip = tmp_path / "alert_clips" / f"{alert.id}.mp4"
+    clip.parent.mkdir()
     if storage == "empty":
         clip.touch()
     elif storage == "directory":
