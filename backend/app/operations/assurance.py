@@ -108,11 +108,7 @@ def _alert_has_retrievable_evidence(
            for path in (alert.snapshot_paths or [])):
         return True
 
-    extra = event.extra or {}
-    return alert_clip_file(
-        extra.get("alert_clip_path"), alert_id=alert.id, recordings_dir=root,
-        expected_sha256=extra.get("alert_clip_sha256"),
-    ) is not None
+    return alert_clip_file(event, alert_id=alert.id, recordings_dir=root) is not None
 
 
 def store_is_open(store: Store, at: datetime) -> bool:

@@ -1102,8 +1102,7 @@ def _to_alert_out(alert: Alert, event: DetectionEvent,
     # The list checks the file cheaply. A single alert's detail verifies a recorded digest.
     recorded_path = extra.get("alert_clip_path")
     has_clip = alert_clip_file(
-        recorded_path, alert_id=alert.id, recordings_dir=settings.recordings_dir,
-        expected_sha256=extra.get("alert_clip_sha256") if verify_clip else None,
+        event, alert_id=alert.id, recordings_dir=settings.recordings_dir, verify_digest=verify_clip,
     ) is not None
     item.clip_url = f"/api/alerts/{alert.id}/clip" if has_clip else None
     if has_clip:
@@ -1691,11 +1690,7 @@ def alert_clip(alert_id: int, db: Session = Depends(get_db),
     if not a:
         raise _evidence_not_found("alert not found")
     ev = db.get(DetectionEvent, a.event_id)
-    extra = (ev.extra or {}) if ev else {}
-    path = alert_clip_file(
-        extra.get("alert_clip_path"), alert_id=a.id, recordings_dir=settings.recordings_dir,
-        expected_sha256=extra.get("alert_clip_sha256"),
-    )
+    path = alert_clip_file(ev, alert_id=a.id, recordings_dir=settings.recordings_dir)
     if path is None:
         raise _evidence_not_found("clip not available")
 

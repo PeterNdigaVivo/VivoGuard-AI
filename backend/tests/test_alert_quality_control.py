@@ -13,7 +13,7 @@ from app.models import (
     Alert, AlertQualityControl, AlertReviewDecision, AssuranceCase, Camera,
     DetectionEvent, RecordingClip, User,
 )
-from app.operations.assurance import create_alert_quality_cases
+from app.operations.assurance import _alert_has_retrievable_evidence, create_alert_quality_cases
 from app.services.alert_feedback import record_verdict
 from app.tasks.alerting import _info_notification_allowed
 from app.services.alert_quality import (
@@ -198,6 +198,57 @@ def test_alert_details_and_playback_check_the_recorded_clip_digest(db, tmp_path,
     with pytest.raises(HTTPException) as exc:
         alert_clip(alert.id, db=db, _u=None)
     assert exc.value.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("rule", "opened_at", "clip_at", "available"),
+    [
+        ("shop_opened_via_occupancy", "2026-12-04T09:00:00+03:00", "2026-12-04T06:00:00Z", True),
+        ("shop_opened_late", "2026-12-04T09:00:00+03:00", "2026-12-04T06:12:00Z", False),
+        ("shop_opened_inferred", "2026-12-04T09:00:00+03:00", None, False),
+        ("shop_opened", "2026-12-04T09:00:00+03:00", "2026-12-04T06:00:00", False),
+        ("shop_opened", "2026-12-04T09:00:00", "2026-12-04T06:00:00Z", False),
+        ("shop_opened", "2026-12-04T10:00:00+03:00", "2026-12-04T07:00:00Z", False),
+        ("shop_opened", None, None, True),
+        ("shop_closed", "2026-12-04T09:00:00+03:00", None, True),
+    ],
+)
+def test_alert_review_requires_clip_timing_to_match_opening_observation(
+    db, tmp_path, monkeypatch, rule, opened_at, clip_at, available,
+):
+    monkeypatch.setattr(settings, "recordings_dir", str(tmp_path))
+    camera = _camera(db)
+    alert, event = _alert(db, camera, age_minutes=10)
+    event.detection_type = "shop_open_close"
+    event.timestamp = datetime(2026, 12, 4, 6, 12, tzinfo=timezone.utc)
+    directory = tmp_path / "alert_clips"
+    directory.mkdir()
+    clip = directory / f"{alert.id}.mp4"
+    footage = b"test footage"
+    clip.write_bytes(footage)
+    event.extra = {
+        "rule": rule,
+        "alert_clip_path": str(clip),
+        "alert_clip_sha256": sha256(footage).hexdigest(),
+    }
+    if opened_at is not None:
+        event.extra["opened_at_iso"] = opened_at
+    if clip_at is not None:
+        event.extra["alert_clip_event_timestamp"] = clip_at
+    db.flush()
+
+    if available:
+        assert alert_clip(alert.id, db=db, _u=None).path == str(clip.resolve())
+    else:
+        with pytest.raises(HTTPException) as exc:
+            alert_clip(alert.id, db=db, _u=None)
+        assert exc.value.status_code == 404
+
+    expected_status = "ready" if available else "unavailable"
+    assert _to_alert_out(alert, event, camera, None).clip_status == expected_status
+    assert get_alert(alert.id, db=db, _u=None).clip_status == expected_status
+    assert _alert_has_retrievable_evidence(alert, event) is available
+    assert clip.read_bytes() == footage
 
 
 def test_operational_summary_separates_quarantined_evidence(db):

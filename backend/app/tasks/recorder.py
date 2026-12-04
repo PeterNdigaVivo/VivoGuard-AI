@@ -53,7 +53,7 @@ from sqlalchemy import and_, or_, select
 from app.config import settings
 from app.tasks.celery_app import celery_app
 from app.utils.evidence_files import (
-    RECORDING_WINDOW_ID, encoded_video_duration_seconds, evidence_sha256,
+    RECORDING_WINDOW_ID, clip_event_time, encoded_video_duration_seconds, evidence_sha256,
     resolve_alert_clip_path, resolve_recording_source,
 )
 from app.utils.network import normalize_rtsp_transport
@@ -447,31 +447,6 @@ def _entrance_clip_for(db, ev, ev_ts):
 def _as_utc(value: datetime) -> datetime:
     return (value.replace(tzinfo=timezone.utc) if value.tzinfo is None
             else value.astimezone(timezone.utc))
-
-
-def _clip_event_time(event) -> datetime | None:
-    """Use the observed opening time carried by deferred store-open alerts."""
-    if event.timestamp is None:
-        return None
-    saved_at = _as_utc(event.timestamp)
-    extra = event.extra or {}
-    if event.detection_type != "shop_open_close" or extra.get("rule") not in (
-        "shop_opened", "shop_opened_late", "shop_opened_inferred", "shop_opened_via_occupancy",
-    ):
-        return saved_at
-    opened_at = extra.get("opened_at_iso")
-    if opened_at is None:
-        return saved_at
-    if not isinstance(opened_at, str):
-        return None
-    try:
-        observed = datetime.fromisoformat(opened_at)
-        if observed.tzinfo is None:
-            return None
-        observed = observed.astimezone(timezone.utc)
-    except (ValueError, OverflowError):
-        return None
-    return observed if observed <= saved_at else None
 
 
 def _recording_covers_event(clip, event_ts: datetime) -> bool:
@@ -1306,7 +1281,7 @@ def _pending_alert_clip_rows(db, since: datetime, *, limit: int = 1000):
         for _, alert_rows in groupby(rows, key=lambda row: row[0].id):
             eligible = (
                 row for row in alert_rows
-                if (event_at := _clip_event_time(row[1])) is not None
+                if (event_at := clip_event_time(row[1])) is not None
                 and _covering_recording_source(row[2], event_at) is not None
             )
             primary = next(eligible, None)
@@ -1372,7 +1347,7 @@ def _recover_pending_clips() -> None:
             if (ev.extra or {}).get("alert_clip_path"):
                 seen.add(alert.id)
                 continue
-            ev_ts = _clip_event_time(ev)
+            ev_ts = clip_event_time(ev)
             if ev_ts is None or not _recording_covers_event(clip, ev_ts):
                 continue
             # Prefer doorway footage for opening and closing events.
@@ -1412,7 +1387,7 @@ def _recover_pending_clips() -> None:
                     or (ev.extra or {}).get("alert_clip_path")):
                 continue
             seen.add(alert.id)
-            ev_ts = _clip_event_time(ev)
+            ev_ts = clip_event_time(ev)
             if ev_ts is None:
                 continue
             entrance = _entrance_clip_for(db, ev, ev_ts)

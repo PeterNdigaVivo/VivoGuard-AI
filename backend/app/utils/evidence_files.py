@@ -1,10 +1,17 @@
 """Shared checks for local evidence files."""
+from __future__ import annotations
+
 import hashlib
 import math
 import re
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from stat import S_ISREG
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from app.models import DetectionEvent
 
 
 RECORDING_WINDOW_ID = re.compile(r"[0-9]{8}_[0-9]{4}")
@@ -55,11 +62,57 @@ def resolve_alert_clip_path(
     return resolved if resolved == directory / f"{alert_id}.mp4" else None
 
 
+def _observed_opening_timestamp(event: DetectionEvent) -> object:
+    extra = event.extra or {}
+    opened_at = extra.get("opened_at_iso")
+    if opened_at is not None and event.detection_type == "shop_open_close" and extra.get("rule") in (
+        "shop_opened", "shop_opened_late", "shop_opened_inferred", "shop_opened_via_occupancy",
+    ):
+        return opened_at
+    return None
+
+
+def _parse_aware_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def clip_event_time(event: DetectionEvent) -> datetime | None:
+    """Resolve the clip anchor, using the observed time for deferred openings."""
+    if event.timestamp is None:
+        return None
+    saved_at = (
+        event.timestamp.replace(tzinfo=timezone.utc) if event.timestamp.tzinfo is None
+        else event.timestamp.astimezone(timezone.utc)
+    )
+    opened_at = _observed_opening_timestamp(event)
+    if opened_at is None:
+        return saved_at
+    observed = _parse_aware_timestamp(opened_at)
+    return observed if observed is not None and observed <= saved_at else None
+
+
 def alert_clip_file(
-    path: object, *, alert_id: int, recordings_dir: str, expected_sha256: object = None,
+    event: DetectionEvent | None, *, alert_id: int, recordings_dir: str,
+    verify_digest: bool = True,
 ) -> Path | None:
-    """Resolve the alert's recorder clip and verify the digest when supplied."""
-    resolved = resolve_alert_clip_path(path, alert_id=alert_id, recordings_dir=recordings_dir)
+    """Resolve playable evidence and verify its recorded timing and digest."""
+    if event is None:
+        return None
+    extra = event.extra or {}
+    if _observed_opening_timestamp(event) is not None:
+        event_at = clip_event_time(event)
+        if event_at is None or _parse_aware_timestamp(extra.get("alert_clip_event_timestamp")) != event_at:
+            return None
+    resolved = resolve_alert_clip_path(
+        extra.get("alert_clip_path"), alert_id=alert_id, recordings_dir=recordings_dir,
+    )
+    expected_sha256 = extra.get("alert_clip_sha256") if verify_digest else None
     if resolved is None or not evidence_file_available(str(resolved)):
         return None
     return resolved if evidence_digest_matches(resolved, expected_sha256) else None
