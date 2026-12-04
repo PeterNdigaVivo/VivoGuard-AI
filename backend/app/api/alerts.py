@@ -948,6 +948,14 @@ def _body(event: DetectionEvent, zone: Zone | None, store=None) -> str:
         )
 
     if dt == "camera_offline":
+        recovery_frame_at = extra.get("recovery_frame_at")
+        if type(recovery_frame_at) in (int, float):
+            try:
+                recovery_time = datetime.fromtimestamp(recovery_frame_at, tz=timezone.utc)
+            except (ValueError, OverflowError, OSError):
+                recovery_time = None
+            if recovery_time is not None:
+                return f"VivoGuard received a fresh frame at {recovery_time:%H:%M UTC on %d %b %Y} after this outage."
         return extra.get("message") or "VivoGuard is not receiving fresh frames from this camera."
     return "Review the footage and decide whether to confirm or dismiss."
 

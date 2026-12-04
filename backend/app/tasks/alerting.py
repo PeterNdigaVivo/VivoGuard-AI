@@ -38,6 +38,12 @@ QUEUE_DEDUP_TTL_SECONDS = 600   # one WhatsApp per zone per 10 min
 # Camera-health thresholds.
 CAMERA_OFFLINE_THRESHOLD_SECONDS = 5 * 60      # > 5 min
 CAMERA_HEALTH_STATE_TTL_SECONDS = 24 * 3600
+_CLEAR_CAMERA_OUTAGE_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1], KEYS[2])
+end
+return 0
+"""
 
 
 def _redis():
@@ -569,18 +575,22 @@ def camera_health_check() -> None:
             start_key = f"vg:cam_offline:start:{camera.id}"
             sent_key = f"vg:cam_offline:sent:{camera.id}"
             frame_at = current_frame_timestamp(health.get(camera.id), now=observed_at)
-            if frame_at is not None and observed_at - frame_at <= CAMERA_OFFLINE_THRESHOLD_SECONDS:
-                r.delete(start_key, sent_key)
-                continue
-
+            fresh = frame_at is not None and observed_at - frame_at <= CAMERA_OFFLINE_THRESHOLD_SECONDS
             episode = r.get(start_key)
             if not episode:
-                # Use the first observation even if multiple polls overlap.
-                r.set(start_key, str(int(observed_at)), nx=True, ex=CAMERA_HEALTH_STATE_TTL_SECONDS)
+                if not fresh:
+                    # Use the first observation even if multiple polls overlap.
+                    r.set(start_key, str(int(observed_at)), nx=True, ex=CAMERA_HEALTH_STATE_TTL_SECONDS)
                 continue
-            r.expire(start_key, CAMERA_HEALTH_STATE_TTL_SECONDS)
-            if r.get(sent_key) == episode:
-                continue
+
+            episode_at = current_frame_timestamp({"last_frame_at": episode}, now=observed_at)
+            if fresh:
+                if episode_at is not None and frame_at <= episode_at:
+                    continue
+            else:
+                r.expire(start_key, CAMERA_HEALTH_STATE_TTL_SECONDS)
+                if r.get(sent_key) == episode:
+                    continue
 
             # Serialize writes for this camera and recover from a missed Redis
             # acknowledgement after the dashboard alert has already committed.
@@ -591,14 +601,17 @@ def camera_health_check() -> None:
             ):
                 db.rollback()
                 continue
-            existing = (db.query(Alert.id)
-                        .join(DetectionEvent, DetectionEvent.id == Alert.event_id)
-                        .filter(
-                            DetectionEvent.camera_id == current.id,
-                            DetectionEvent.detection_type == "camera_offline",
-                            DetectionEvent.extra["outage_started_at"].as_string() == episode,
-                        ).first())
-            if existing is None:
+            event = (db.query(DetectionEvent)
+                     .join(Alert, Alert.event_id == DetectionEvent.id)
+                     .filter(
+                         DetectionEvent.camera_id == current.id,
+                         DetectionEvent.detection_type == "camera_offline",
+                         DetectionEvent.extra["outage_started_at"].as_string() == episode,
+                     ).first())
+            if fresh:
+                if event is not None and episode_at is not None and "recovery_frame_at" not in (event.extra or {}):
+                    event.extra = {**(event.extra or {}), "recovery_frame_at": frame_at}
+            elif event is None:
                 detail = "No recent frame observed."
                 if frame_at is not None:
                     last_frame = datetime.fromtimestamp(frame_at, tz=timezone.utc).strftime("%H:%M UTC")
@@ -618,7 +631,11 @@ def camera_health_check() -> None:
                     training_eligible=False,
                 )
             db.commit()
-            r.set(sent_key, episode, ex=CAMERA_HEALTH_STATE_TTL_SECONDS)
+            if fresh:
+                # Clear only the episode we checked, after its evidence is saved.
+                r.eval(_CLEAR_CAMERA_OUTAGE_LUA, 2, start_key, sent_key, episode)
+            else:
+                r.set(sent_key, episode, ex=CAMERA_HEALTH_STATE_TTL_SECONDS)
 
 
 # ---- Uniform-violation manager notification ---------------------------
