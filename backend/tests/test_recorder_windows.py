@@ -1154,6 +1154,75 @@ def test_mid_window_recovery_respects_per_camera_retry_cooldowns(monkeypatch, tm
     assert publish.call_count == 3
 
 
+@pytest.mark.parametrize(
+    ("attempt", "preserve"), [
+        ("current_writer", True),
+        ("previous_window", False),
+        ("different_output", False),
+        ("unscheduled_camera", False),
+        ("empty_output", False),
+        ("stale_output", False),
+    ],
+)
+def test_recorder_tick_checks_live_outputs_when_all_pid_keys_are_missing(
+    monkeypatch, tmp_path, attempt, preserve,
+):
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)
+    now = _at(10)
+    window_id, _, _ = _current_window(now)
+    row_window = "20260821_0000" if attempt == "previous_window" else window_id
+    camera_id = 3 if attempt == "unscheduled_camera" else 2
+    clip = tmp_path / "clips" / row_window / "0" / f"{camera_id}.mp4"
+    clip.parent.mkdir(parents=True)
+    if attempt == "empty_output":
+        clip.touch()
+    else:
+        clip.write_bytes(b"\x00\x00\x00\x0cmdatdata")
+        if attempt == "stale_output":
+            stale = clip.stat().st_mtime - 600
+            os.utime(clip, (stale, stale))
+    output = clip.with_name("2_different.mp4") if attempt == "different_output" else clip
+    with session() as db:
+        db.add(RecordingClip(
+            camera_id=camera_id, window_id=row_window, file_path=str(clip),
+            started_at=now - timedelta(minutes=1), status="recording",
+        ))
+        db.commit()
+
+    broker = _RepairRedis()
+    broker.values.clear()
+    broker.values[recorder._CURRENT_WINDOW_KEY] = window_id
+    stop = Mock()
+    restart = Mock(return_value=0)
+    repair = Mock()
+    monkeypatch.setattr("app.database.SessionLocal", session)
+    monkeypatch.setattr(recorder, "_eat_now", lambda: now)
+    monkeypatch.setattr(recorder, "_key_cameras", lambda _db: [SimpleNamespace(id=2)])
+    monkeypatch.setattr(recorder, "_owned_recorder_outputs", lambda: {202: str(output)})
+    monkeypatch.setattr(recorder, "_stop_all", stop)
+    monkeypatch.setattr(recorder, "_start_window", restart)
+    monkeypatch.setattr(recorder, "_repair_missing_recordings", repair)
+    monkeypatch.setattr(recorder, "_publish_recording_health", Mock())
+
+    recorder._run_tick(broker)
+
+    if preserve:
+        stop.assert_not_called()
+        restart.assert_not_called()
+        repair.assert_called_once()
+    else:
+        stop.assert_called_once_with(broker)
+        restart.assert_called_once()
+        repair.assert_not_called()
+    with session() as db:
+        saved = db.query(RecordingClip).one()
+        assert saved.status == (
+            "recording" if preserve or row_window != window_id else "completed"
+        )
+
+
 def test_overlapping_recorder_tick_skips_window_changes(monkeypatch, tmp_path):
     broker = Mock()
     connect = Mock(return_value=broker)

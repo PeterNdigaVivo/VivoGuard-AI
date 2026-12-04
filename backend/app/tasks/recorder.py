@@ -940,12 +940,35 @@ def _close_dead_recording_attempts(db, window_id: str, dead_paths: set[str]) -> 
     _finalize_recording_rows(rows, closed_at=datetime.now(timezone.utc))
 
 
+def _live_recording_outputs(db, window_id: str, camera_ids: set[int], live_paths: set[str]):
+    """Match source processes to open recording attempts for the current window."""
+    from app.models import RecordingClip
+
+    return (
+        db.query(RecordingClip.camera_id, RecordingClip.file_path)
+        .filter(RecordingClip.window_id == window_id,
+                RecordingClip.status == "recording",
+                RecordingClip.camera_id.in_(camera_ids),
+                RecordingClip.file_path.in_(live_paths))
+        .all()
+    )
+
+
+def _current_window_has_writing_source(db, window_id: str) -> bool:
+    live_paths = set(_owned_recorder_outputs().values())
+    if not live_paths:
+        return False
+    camera_ids = {int(camera.id) for camera in _key_cameras(db)}
+    return any(
+        _recording_output_has_data(path)
+        for _, path in _live_recording_outputs(db, window_id, camera_ids, live_paths)
+    )
+
+
 def _repair_missing_recordings(
     db, r, window_id: str, seconds: int, *, previous_window_id: str | None = None,
 ) -> int:
     """Restart only missing live-camera recorders, with bounded retries."""
-    from app.models import RecordingClip
-
     cameras = {int(camera.id): camera for camera in _key_cameras(db)}
     active_ids, live_ids, starting_ids, dead_paths = _recording_coverage_ids(r, window_id, set(cameras))
     repair_ids = set(cameras) - active_ids - starting_ids
@@ -954,15 +977,8 @@ def _repair_missing_recordings(
     if untracked_ids and live_paths:
         # Redis may lose individual PID keys while their processes keep writing.
         # Use exact output paths from current-window rows before starting a replacement.
-        untracked_writers = (
-            db.query(RecordingClip.camera_id)
-            .filter(RecordingClip.window_id == window_id,
-                    RecordingClip.status == "recording",
-                    RecordingClip.camera_id.in_(untracked_ids),
-                    RecordingClip.file_path.in_(live_paths))
-            .all()
-        )
-        repair_ids.difference_update(camera_id for (camera_id,) in untracked_writers)
+        untracked_writers = _live_recording_outputs(db, window_id, untracked_ids, live_paths)
+        repair_ids.difference_update(camera_id for camera_id, _ in untracked_writers)
     _close_dead_recording_attempts(db, window_id, dead_paths - live_paths)
 
     repaired = 0
@@ -1087,41 +1103,28 @@ def _run_tick(r) -> None:
 
     window_id, seconds, wstart = win
     if prev == window_id:
-        # Already the current window. Normally nothing to do — but if the
-        # recorder container restarted mid-window, the Redis window marker
-        # persists while all ffmpeg children died with the old container.
-        # Detect that (no live ffmpeg) and respawn for the REMAINING window
-        # time, instead of silently recording nothing until 14:00/19:00.
-        if not _any_recording_alive(r):
-            remaining = int((wstart.timestamp() + seconds) - now_eat.timestamp())
+        remaining = int((wstart.timestamp() + seconds) - now_eat.timestamp())
+        with SessionLocal() as db:
             if remaining > 30:
-                _stop_all(r)                     # clear stale pid keys
-                with SessionLocal() as db:
-                    # Close stale files before adding continuation rows.
-                    # Their coverage ends at the last write, capped at restart.
-                    _close_window(
-                        db, window_id,
-                        ended_at=datetime.now(timezone.utc),
-                    )
-                    started = _start_window(db, r, window_id, remaining, recovering=True)
-                if started:
-                    log.warning("recorder: launched %d mid-window recovery attempts for %s "
-                                "(%ds remaining)", started, window_id, remaining)
-        else:
-            remaining = int((wstart.timestamp() + seconds) - now_eat.timestamp())
-            if remaining > 30:
-                # During rollover, recently proven RTSP output is still
-                # useful even when the independent streamer has no fresh frame.
-                previous_window_id = None
-                window_age = now_eat.timestamp() - wstart.timestamp()
-                if 0 <= window_age < _ROLLOVER_PROOF_GRACE_SECONDS:
-                    previous = _current_window(wstart - timedelta(seconds=1))
-                    previous_window_id = previous[0] if previous is not None else None
-                with SessionLocal() as db:
+                # A restart can leave the window marker but kill its recorders.
+                # Missing PID keys can also leave healthy writers in the same window.
+                if _any_recording_alive(r) or _current_window_has_writing_source(db, window_id):
+                    previous_window_id = None
+                    window_age = now_eat.timestamp() - wstart.timestamp()
+                    if 0 <= window_age < _ROLLOVER_PROOF_GRACE_SECONDS:
+                        previous = _current_window(wstart - timedelta(seconds=1))
+                        previous_window_id = previous[0] if previous is not None else None
                     _repair_missing_recordings(
                         db, r, window_id, remaining, previous_window_id=previous_window_id,
                     )
-        with SessionLocal() as db:
+                else:
+                    _stop_all(r)
+                    # Close stale files before adding continuation rows.
+                    _close_window(db, window_id, ended_at=datetime.now(timezone.utc))
+                    started = _start_window(db, r, window_id, remaining, recovering=True)
+                    if started:
+                        log.warning("recorder: launched %d mid-window recovery attempts for %s "
+                                    "(%ds remaining)", started, window_id, remaining)
             _publish_recording_health(db, r, window_id)
         return
     # Transition: stop + retain the previous source window, start the new one.
