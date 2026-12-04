@@ -8,9 +8,17 @@ from app.tasks import inference_watchdog
 from app.tasks.inference_watchdog import _signature, inference_health_problems
 
 
+HEALTH = {
+    "last_run_ts": 990,
+    "inference_shards": {},
+    "critical_cameras_overdue": 0,
+    "standard_cameras_overdue": 0,
+}
+
+
 def test_watchdog_identifies_only_stalled_shards():
     authoritative = {
-        "last_run_ts": 990,
+        **HEALTH,
         "inference_shards": {
             "inference.0": {
                 "cameras": 30, "active": 8, "queue_depth": 22,
@@ -38,7 +46,7 @@ def test_watchdog_identifies_only_stalled_shards():
 
 def test_watchdog_does_not_require_disabled_shadow():
     assert inference_health_problems(
-        {"last_run_ts": 990, "inference_shards": {}},
+        HEALTH,
         None,
         shadow_expected=False,
         now=1000,
@@ -50,8 +58,7 @@ def test_watchdog_does_not_require_disabled_shadow():
 def test_watchdog_reports_critical_camera_gap_without_gpu_shadow():
     problems = inference_health_problems(
         {
-            "last_run_ts": 990,
-            "inference_shards": {},
+            **HEALTH,
             "critical_cameras_overdue": 2,
             "critical_camera_ids_overdue": [17, 23],
             "critical_max_gap_seconds": 421.0,
@@ -76,8 +83,7 @@ def test_watchdog_reports_critical_camera_gap_without_gpu_shadow():
 def test_watchdog_reports_standard_camera_gap_without_gpu_shadow():
     problems = inference_health_problems(
         {
-            "last_run_ts": 990,
-            "inference_shards": {},
+            **HEALTH,
             "standard_cameras_overdue": 3,
             "standard_camera_ids_overdue": [31, 44, 52],
             "standard_max_gap_seconds": 1081.0,
@@ -102,8 +108,7 @@ def test_watchdog_reports_standard_camera_gap_without_gpu_shadow():
 def test_watchdog_warns_before_standard_camera_gap_breaches_sla():
     problems = inference_health_problems(
         {
-            "last_run_ts": 990,
-            "inference_shards": {},
+            **HEALTH,
             "standard_cameras_overdue": 0,
             "standard_max_gap_seconds": 725.0,
             "standard_gap_sla_seconds": 900,
@@ -128,8 +133,7 @@ def test_watchdog_warns_before_standard_camera_gap_breaches_sla():
 def test_watchdog_does_not_duplicate_headroom_when_gap_is_overdue():
     problems = inference_health_problems(
         {
-            "last_run_ts": 990,
-            "inference_shards": {},
+            **HEALTH,
             "standard_cameras_overdue": 1,
             "standard_camera_ids_overdue": [31],
             "standard_max_gap_seconds": 910.0,
@@ -150,7 +154,7 @@ def test_watchdog_does_not_duplicate_headroom_when_gap_is_overdue():
 
 def test_watchdog_reports_expected_missing_or_unsafe_shadow():
     assert inference_health_problems(
-        {"last_run_ts": 990, "inference_shards": {}},
+        HEALTH,
         None,
         shadow_expected=True,
         now=1000,
@@ -159,7 +163,7 @@ def test_watchdog_reports_expected_missing_or_unsafe_shadow():
     ) == [{"code": "batch_shadow_missing"}]
 
     problems = inference_health_problems(
-        {"last_run_ts": 990, "inference_shards": {}},
+        HEALTH,
         {
             "last_run_ts": 700,
             "authoritative": True,
@@ -206,9 +210,62 @@ def test_watchdog_keeps_outage_until_authoritative_heartbeat_returns(monkeypatch
     assert json.loads(values[inference_watchdog.STATE_KEY])["first_seen_ts"] == 900
     assert values[inference_watchdog.SENT_KEY] == "already-sent"
 
-    values[inference_watchdog.AUTHORITATIVE_KEY] = json.dumps({"last_run_ts": 880})
+    values[inference_watchdog.AUTHORITATIVE_KEY] = json.dumps({
+        **HEALTH, "standard_cameras_overdue": None,
+    })
+    inference_watchdog.inference_health_watchdog.run()
+    broker.delete.assert_not_called()
+
+    values[inference_watchdog.AUTHORITATIVE_KEY] = json.dumps({**HEALTH, "last_run_ts": 880})
     inference_watchdog.inference_health_watchdog.run()
     broker.delete.assert_called_once_with(inference_watchdog.STATE_KEY, inference_watchdog.SENT_KEY)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("critical_cameras_overdue", None),
+    ("standard_cameras_overdue", "unknown"),
+    ("standard_cameras_overdue", False),
+    ("standard_cameras_overdue", -1),
+    ("inference_shards", None),
+    ("inference_shards", {"inference": []}),
+    ("inference_shards", {"inference": {"queue_depth": 3, "active": None, "cameras": 9}}),
+])
+def test_watchdog_reports_unavailable_supervisor_metrics(field, value):
+    problems = inference_health_problems(
+        {**HEALTH, field: value}, None, shadow_expected=False, now=1000,
+        max_shadow_age_seconds=120, max_schedule_wait_seconds=2,
+    )
+
+    assert problems == [{"code": "authoritative_metrics_unavailable", "metrics": [field]}]
+    summary = inference_watchdog._problem_summary(problems)
+    assert "inference supervisor" in summary
+    assert "unavailable" in summary
+
+
+def test_watchdog_keeps_known_faults_when_other_metrics_are_unavailable():
+    health = {
+        **HEALTH,
+        "critical_cameras_overdue": 2,
+        "standard_cameras_overdue": None,
+        "inference_shards": {
+            "inference.0": {"queue_depth": 3, "active": 0, "cameras": 9},
+            "inference.1": None,
+        },
+    }
+    problems = inference_health_problems(
+        health, None, shadow_expected=False, now=1000,
+        max_shadow_age_seconds=120, max_schedule_wait_seconds=2,
+    )
+
+    by_code = {problem["code"]: problem for problem in problems}
+    assert set(by_code) == {
+        "authoritative_metrics_unavailable", "critical_camera_gap_sla", "shard_not_consuming",
+    }
+    assert by_code["critical_camera_gap_sla"]["overdue_cameras"] == 2
+    assert by_code["shard_not_consuming"]["queue"] == "inference.0"
+    assert by_code["authoritative_metrics_unavailable"]["metrics"] == [
+        "inference_shards", "standard_cameras_overdue",
+    ]
 
 
 def test_watchdog_signature_ignores_volatile_depth_and_age():
@@ -228,7 +285,7 @@ def test_watchdog_signature_ignores_volatile_depth_and_age():
 
 def test_watchdog_does_not_rearm_during_same_changing_outage(monkeypatch):
     authoritative = {
-        "last_run_ts": 990,
+        **HEALTH,
         "inference_shards": {
             "inference": {"cameras": 10, "active": 0, "queue_depth": 4},
         },
@@ -278,7 +335,7 @@ def test_watchdog_does_not_rearm_during_same_changing_outage(monkeypatch):
 
 def test_watchdog_checks_notification_policy_before_session_detaches(monkeypatch):
     authoritative = {
-        "last_run_ts": 990,
+        **HEALTH,
         "inference_shards": {
             "inference": {"cameras": 10, "active": 0, "queue_depth": 4},
         },

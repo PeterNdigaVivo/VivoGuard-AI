@@ -32,6 +32,10 @@ def _decode(raw: Any) -> dict | None:
         return None
 
 
+def _nonnegative_count(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
 def inference_health_problems(
     authoritative: dict | None,
     shadow: dict | None,
@@ -56,24 +60,45 @@ def inference_health_problems(
         problems.append({"code": "authoritative_heartbeat_unavailable"})
         authoritative = None
 
-    for queue, health in ((authoritative or {}).get("inference_shards") or {}).items():
+    coverage = authoritative or {}
+    shards = coverage.get("inference_shards")
+    shards_available = isinstance(shards, dict)
+    for queue, health in (shards.items() if isinstance(shards, dict) else ()):
         if not isinstance(health, dict):
+            shards_available = False
             continue
-        depth = int(health.get("queue_depth") or 0)
-        active = int(health.get("active") or 0)
+        depth = _nonnegative_count(health.get("queue_depth"))
+        active = _nonnegative_count(health.get("active"))
+        assigned = _nonnegative_count(health.get("cameras"))
+        if depth is None or active is None or assigned is None or active > assigned:
+            shards_available = False
+            continue
         if depth > 0 and active == 0:
             problems.append({
                 "code": "shard_not_consuming",
                 "queue": str(queue),
                 "queue_depth": depth,
-                "assigned_cameras": int(health.get("cameras") or 0),
+                "assigned_cameras": assigned,
             })
 
-    overdue = (authoritative or {}).get("critical_cameras_overdue")
-    if overdue is not None and int(overdue) > 0:
+    overdue = _nonnegative_count(coverage.get("critical_cameras_overdue"))
+    standard_overdue = _nonnegative_count(coverage.get("standard_cameras_overdue"))
+    if authoritative is not None:
+        unavailable = [
+            metric for metric, measured in (
+                ("inference_shards", shards_available),
+                ("critical_cameras_overdue", overdue is not None),
+                ("standard_cameras_overdue", standard_overdue is not None),
+            )
+            if not measured
+        ]
+        if unavailable:
+            problems.append({"code": "authoritative_metrics_unavailable", "metrics": unavailable})
+
+    if overdue is not None and overdue > 0:
         problems.append({
             "code": "critical_camera_gap_sla",
-            "overdue_cameras": int(overdue),
+            "overdue_cameras": overdue,
             "camera_ids": list(
                 (authoritative or {}).get("critical_camera_ids_overdue") or []
             ),
@@ -85,11 +110,10 @@ def inference_health_problems(
             ),
         })
 
-    standard_overdue = (authoritative or {}).get("standard_cameras_overdue")
-    if standard_overdue is not None and int(standard_overdue) > 0:
+    if standard_overdue is not None and standard_overdue > 0:
         problems.append({
             "code": "standard_camera_gap_sla",
-            "overdue_cameras": int(standard_overdue),
+            "overdue_cameras": standard_overdue,
             "camera_ids": list(
                 (authoritative or {}).get("standard_camera_ids_overdue") or []
             ),
@@ -100,8 +124,8 @@ def inference_health_problems(
                 (authoritative or {}).get("standard_gap_sla_seconds") or 0
             ),
         })
-    else:
-        standard_gap = (authoritative or {}).get("standard_max_gap_seconds")
+    elif standard_overdue == 0:
+        standard_gap = coverage.get("standard_max_gap_seconds")
         standard_sla = int(
             (authoritative or {}).get("standard_gap_sla_seconds") or 0
         )
@@ -164,6 +188,8 @@ def _problem_summary(problems: list[dict]) -> str:
     for problem in problems:
         if problem["code"] == "authoritative_heartbeat_unavailable":
             parts.append("the inference supervisor has no current heartbeat")
+        elif problem["code"] == "authoritative_metrics_unavailable":
+            parts.append("the inference supervisor's camera-gap or shard measurements are unavailable")
         elif problem["code"] == "shard_not_consuming":
             parts.append(
                 f"{problem['queue']} has {problem['queue_depth']} queued task(s) "
