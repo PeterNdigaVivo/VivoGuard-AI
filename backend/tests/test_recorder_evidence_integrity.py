@@ -67,13 +67,14 @@ def test_source_coverage_requires_nonempty_media(tmp_path, status):
 @pytest.mark.parametrize(
     "unusable",
     ["ended", "missing_path", "empty_path", "deleted", "missing_file", "empty_file",
-     "wrong_camera", "headers_only", "truncated_media"],
+     "wrong_camera", "wrong_recorded_store", "headers_only", "truncated_media"],
 )
 def test_entrance_selection_reaches_valid_source_after_unusable_rows(tmp_path, monkeypatch, unusable):
     monkeypatch.setattr(recorder.settings, "recordings_dir", str(tmp_path))
     db = _session()
     store = Store(name="Evidence Store", country="Kenya")
-    db.add(store); db.flush()
+    previous_store = Store(name="Previous Store", country="Kenya")
+    db.add_all([store, previous_store]); db.flush()
     anchor = Camera(
         name="Anchor", brand="generic", connection_type="lan_rtsp",
         host="127.0.0.1", store_id=store.id,
@@ -94,7 +95,10 @@ def test_entrance_selection_reaches_valid_source_after_unusable_rows(tmp_path, m
     source_dir.mkdir(parents=True)
     valid_path = source_dir / f"{entrance.id}.mp4"
     source_camera_id = anchor.id if unusable == "wrong_camera" else entrance.id
-    unusable_path = source_dir / f"{source_camera_id}_unusable.mp4"
+    recorded_store = previous_store if unusable == "wrong_recorded_store" else store
+    unusable_dir = source_dir.parent / str(recorded_store.id)
+    unusable_dir.mkdir(exist_ok=True)
+    unusable_path = unusable_dir / f"{source_camera_id}_unusable.mp4"
     valid_path.write_bytes(_MP4_HEADER + _MP4_MEDIA)
     if unusable != "missing_file":
         unusable_path.write_bytes({
@@ -115,7 +119,7 @@ def test_entrance_selection_reaches_valid_source_after_unusable_rows(tmp_path, m
     db.add(valid)
     for index in range(21):
         db.add(RecordingClip(
-            camera_id=entrance.id, store_id=store.id, window_id=window_id,
+            camera_id=entrance.id, store_id=recorded_store.id, window_id=window_id,
             file_path=paths.get(unusable, str(unusable_path)),
             started_at=event_ts - timedelta(minutes=10, seconds=index),
             ended_at=ended_at, status=status,
@@ -173,6 +177,20 @@ def test_cross_camera_evidence_requires_same_store_entrance(tmp_path):
     )
 
     assert _clip_source_matches_event(db, event, valid) is True
+    assert _clip_source_matches_event(db, event, invalid) is False
+    event.extra = {"store_id": other_store.id}
+    assert _clip_source_matches_event(db, event, invalid) is False
+    select_source = Mock()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(recorder, "_first_covering_recording", select_source)
+        assert _entrance_clip_for(db, event, datetime.now(timezone.utc)) is None
+    select_source.assert_not_called()
+
+    event.extra = {}
+    assert _clip_source_matches_event(db, event, valid) is True
+    valid.store_id = None
+    assert _clip_source_matches_event(db, event, valid) is True
+    invalid.store_id = store.id
     assert _clip_source_matches_event(db, event, invalid) is False
     event.detection_type = "intrusion"
     assert _clip_source_matches_event(db, event, valid) is False

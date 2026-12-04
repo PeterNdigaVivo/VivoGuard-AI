@@ -390,14 +390,18 @@ def _source_recording_at(event_timestamp):
 
 
 def _first_covering_recording(
-    db, camera_ids: Collection[int], event_ts: datetime, *, require_recent_write: bool = False,
+    db, camera_ids: Collection[int], event_ts: datetime, *,
+    require_recent_write: bool = False, store_id: int | None = None,
 ):
     """Fetch sources in batches so unusable files cannot mask a later match."""
     from app.models import RecordingClip
 
+    filters = [RecordingClip.camera_id.in_(camera_ids), _source_recording_at(event_ts)]
+    if store_id is not None:
+        filters.append(or_(RecordingClip.store_id == store_id, RecordingClip.store_id.is_(None)))
     candidates = (
         select(RecordingClip)
-        .where(RecordingClip.camera_id.in_(camera_ids), _source_recording_at(event_ts))
+        .where(*filters)
         .order_by(RecordingClip.started_at.desc(), RecordingClip.id.desc())
         .execution_options(yield_per=20)
     )
@@ -410,6 +414,17 @@ def _first_covering_recording(
     return None
 
 
+def _opening_event_store_id(db, ev) -> int | None:
+    """Bind alternate recordings to the event camera's store."""
+    from app.models import Camera
+
+    store_id = db.query(Camera.store_id).filter(Camera.id == ev.camera_id).scalar()
+    declared_store_id = (ev.extra or {}).get("store_id")
+    if declared_store_id is not None and str(declared_store_id) != str(store_id):
+        return None
+    return store_id
+
+
 def _entrance_clip_for(db, ev, ev_ts):
     """Entrance-camera preference for store-open clips (Issue 3, Aug
     2026): shop_opened_via_occupancy / inferred alerts anchor on
@@ -418,19 +433,15 @@ def _entrance_clip_for(db, ev, ev_ts):
     one of the store's entry_exit-tagged cameras covering the event
     time, or None (caller keeps the event camera's clip). No-op when
     the event camera already IS an entrance camera."""
-    from app.models import Camera
     from app.services.incident_foundations import entrance_camera_ids
 
-    store_id = (ev.extra or {}).get("store_id")
-    if store_id is None and ev.camera_id:
-        cam = db.get(Camera, ev.camera_id)
-        store_id = cam.store_id if cam else None
+    store_id = _opening_event_store_id(db, ev)
     if store_id is None:
         return None
-    entrance = entrance_camera_ids(db, int(store_id))
+    entrance = entrance_camera_ids(db, store_id)
     if not entrance or ev.camera_id in entrance:
         return None
-    return _first_covering_recording(db, entrance, ev_ts)
+    return _first_covering_recording(db, entrance, ev_ts, store_id=store_id)
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -493,19 +504,15 @@ def _clip_source_matches_event(db, ev, clip) -> bool:
     if (ev.detection_type or "") != "shop_open_close":
         return False
     from app.models import Camera, Zone
-    event_store_id = (ev.extra or {}).get("store_id")
-    if event_store_id is None:
-        event_store_id = db.query(Camera.store_id).filter(
-            Camera.id == ev.camera_id).scalar()
-    source_store_id = clip.store_id
-    if source_store_id is None:
-        source_store_id = db.query(Camera.store_id).filter(
-            Camera.id == clip.camera_id).scalar()
-    if (event_store_id is None or source_store_id is None
-            or int(event_store_id) != int(source_store_id)):
+    store_id = _opening_event_store_id(db, ev)
+    if store_id is None or (clip.store_id is not None and clip.store_id != store_id):
         return False
-    source_zones = (db.query(Zone.detection_types_json)
-                      .filter(Zone.camera_id == clip.camera_id).all())
+    source_zones = (
+        db.query(Zone.detection_types_json)
+        .join(Camera, Camera.id == Zone.camera_id)
+        .filter(Camera.id == clip.camera_id, Camera.store_id == store_id)
+        .all()
+    )
     return any("entry_exit" in (types or []) for (types,) in source_zones)
 
 
