@@ -33,6 +33,7 @@ from app.stream.frame_buffer import FrameBuffer
 from app.stream.reconnect import Backoff
 from app.utils.stream_secrets import (
     redact_stream_credentials,
+    reject_unsafe_snapshot_redirect,
     strip_stream_userinfo,
 )
 
@@ -94,8 +95,10 @@ class HttpSnapshotWorker(threading.Thread):
                 raise RuntimeError("snapshot worker stopped")
             if self._client is None:
                 # Some NVR firmware redirects the snapshot URL to HTTPS.
-                self._client = httpx.Client(timeout=10.0, verify=False,
-                                            follow_redirects=True)
+                self._client = httpx.Client(
+                    timeout=10.0, verify=False, follow_redirects=True,
+                    event_hooks={"response": [reject_unsafe_snapshot_redirect]},
+                )
             client = self._client
         if self._stop_event.is_set():
             raise RuntimeError("snapshot worker stopped")

@@ -28,7 +28,7 @@ from typing import Optional
 
 import httpx
 
-from app.utils.stream_secrets import redact_stream_structure
+from app.utils.stream_secrets import redact_stream_structure, reject_unsafe_snapshot_redirect
 
 log = logging.getLogger("streamer.auto_transport")
 
@@ -124,8 +124,10 @@ def _try_snapshot(url: str, username: str | None, password: str | None,
         digest = httpx.DigestAuth(username, password or "") if username else None
         # follow_redirects: HTTPS-redirecting NVRs 302 the snapshot URL;
         # the JPEG-magic check below still gates what counts as success.
-        with httpx.Client(timeout=timeout, verify=False,
-                          follow_redirects=True) as c:
+        with httpx.Client(
+            timeout=timeout, verify=False, follow_redirects=True,
+            event_hooks={"response": [reject_unsafe_snapshot_redirect]},
+        ) as c:
             r = c.get(url, auth=digest)
             if r.status_code == 401 and username:
                 r = c.get(url, auth=(username, password or ""))

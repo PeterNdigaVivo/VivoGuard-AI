@@ -6,6 +6,7 @@ import pytest
 from PIL import Image
 from redis.exceptions import ConnectionError as RedisConnectionError
 
+from app.stream.auto_transport import _try_snapshot
 from app.stream.http_snapshot_worker import HttpSnapshotWorker
 
 
@@ -67,6 +68,54 @@ def test_successful_basic_fallback_is_reused_on_next_snapshot():
         assert worker._get_jpeg() == JPEG
 
     assert schemes == ["", "Basic", "Basic"]
+
+
+@pytest.mark.parametrize("consumer", ["worker", "probe"])
+@pytest.mark.parametrize(("initial", "redirect", "allowed"), [
+    ("https://camera.invalid/snapshot", "/capture", True),
+    ("http://camera.invalid/snapshot", "https://camera.invalid/capture", True),
+    ("https://camera.invalid/snapshot", "https://other.invalid/capture", False),
+    ("https://camera.invalid/snapshot", "http://camera.invalid/capture", False),
+    ("https://camera.invalid/snapshot", "https://camera.invalid:8443/capture", False),
+    ("https://camera.invalid/snapshot", "https://synthetic@camera.invalid/capture", False),
+])
+def test_snapshot_clients_keep_redirects_on_the_camera_endpoint(
+    monkeypatch, consumer, initial, redirect, allowed,
+):
+    requests = []
+
+    def endpoint(request):
+        requests.append(request.url)
+        if len(requests) == 1:
+            return httpx.Response(302, headers={"Location": redirect})
+        return httpx.Response(200, content=JPEG)
+
+    client_type = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(endpoint), **kwargs),
+    )
+    if consumer == "probe":
+        result, reason = _try_snapshot(initial, "test-user", "test-password")
+        assert result is allowed
+        if not allowed:
+            assert "Unsafe snapshot redirect" in reason
+            assert "synthetic" not in reason
+    else:
+        worker = HttpSnapshotWorker(
+            9, initial, username="test-user", password="test-password", buffer=Mock(),
+        )
+        try:
+            if allowed:
+                assert worker._get_jpeg() == JPEG
+            else:
+                with pytest.raises(RuntimeError, match="Unsafe snapshot redirect"):
+                    worker._get_jpeg()
+        finally:
+            worker.stop()
+
+    assert len(requests) == (2 if allowed else 1)
+    assert all(request.host == "camera.invalid" for request in requests)
 
 
 def test_snapshot_retries_incomplete_jpeg_without_publishing_it(monkeypatch, caplog):
