@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # Site-specific minimums for fresh inference feeds and in-window recordings.
-# Redeployments also preserve the current fresh inference feed count.
+# Redeployments also preserve the current inference and recording coverage.
 DEPLOY_MIN_FRESH_CAMERAS=${DEPLOY_MIN_FRESH_CAMERAS-0}
 DEPLOY_MIN_RECORDING_CAMERAS=${DEPLOY_MIN_RECORDING_CAMERAS-0}
 if [[ ! "$DEPLOY_MIN_FRESH_CAMERAS" =~ ^[0-9]+$ ||
@@ -81,6 +81,24 @@ if [ -n "$running_inference" ]; then
   fi
   DEPLOY_MIN_FRESH_CAMERAS="$live_fresh_minimum"
   echo "→ minimum fresh inference feeds after restart: $DEPLOY_MIN_FRESH_CAMERAS"
+fi
+
+if ! running_recorder=$(docker compose ps --status running -q recorder); then
+  echo "Release preflight failed: cannot list recorder workers" >&2
+  exit 1
+fi
+if [ -n "$running_recorder" ]; then
+  if ! live_recording_minimum=$(
+    docker compose exec -T redis redis-cli --raw GET vg:recording:health \
+      | docker compose run --rm --no-deps -T --entrypoint python recorder \
+        -m app.utils.inference_recovery --baseline-recording-minimum \
+        --minimum-cameras "$DEPLOY_MIN_RECORDING_CAMERAS"
+  ) || [[ ! "$live_recording_minimum" =~ ^[0-9]+$ ]]; then
+    echo "Release preflight failed: current recording coverage could not be verified" >&2
+    exit 1
+  fi
+  DEPLOY_MIN_RECORDING_CAMERAS="$live_recording_minimum"
+  echo "→ minimum cameras recording after restart: $DEPLOY_MIN_RECORDING_CAMERAS"
 fi
 
 # 4. Start only stateful dependencies.  Keep the currently running API and

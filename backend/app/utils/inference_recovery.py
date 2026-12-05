@@ -77,14 +77,14 @@ def inference_recovered(
 
 
 def recording_recovery_error(
-    health: object, *, now: float, after: int, min_recording: int = 0,
+    health: object, *, now: float, after: int | None, min_recording: int = 0,
 ) -> str | None:
     if not isinstance(health, dict):
         return "recording heartbeat unavailable or unreadable"
     age = _heartbeat_age(health, now)
-    if age is None or not 0 <= age < 120:
+    if isinstance(health.get("last_run_ts"), bool) or age is None or not 0 <= age < 120:
         return "recording heartbeat expired or has an invalid timestamp"
-    if int(float(health["last_run_ts"])) <= after:
+    if after is not None and int(float(health["last_run_ts"])) <= after:
         return "recording heartbeat predates the release cutoff"
     window_active = health.get("window_active")
     expected = health.get("cameras_expected")
@@ -100,11 +100,18 @@ def recording_recovery_error(
         if recording:
             return "recording count is inconsistent with an inactive window"
         return "recording window is inactive but a recovery minimum is set" if min_recording else None
-    if expected and not recording:
+    if after is not None and expected and not recording:
         return f"no cameras recording in an active window ({recording}/{expected})"
     if recording < min_recording:
         return f"recording coverage {recording}/{expected} is below {min_recording}"
     return None
+
+
+def baseline_recording_minimum(health: object, *, now: float, configured: int) -> int | None:
+    """Preserve validated recording coverage even when it is already degraded."""
+    if not isinstance(health, dict) or recording_recovery_error(health, now=now, after=None):
+        return None
+    return max(configured, health["cameras_recording"])
 
 
 def _configured_recording_recovery_error(after: int, *, min_recording: int = 0) -> str | None:
@@ -241,6 +248,8 @@ if __name__ == "__main__":
     mode.add_argument("--summary", action="store_true")
     mode.add_argument("--baseline-fresh-minimum", action="store_true",
                       help="print the greater of current fresh coverage and the configured minimum")
+    mode.add_argument("--baseline-recording-minimum", action="store_true",
+                      help="print the greater of current recording coverage and the configured minimum")
     mode.add_argument("--after", type=int, metavar="UNIX_SECONDS",
                       help="require a heartbeat written after service recreation")
     mode.add_argument(
@@ -258,7 +267,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.minimum_cameras is not None and (
         args.minimum_cameras < 0
-        or not (args.baseline_fresh_minimum or args.after is not None or args.recording_after is not None)
+        or not (
+            args.baseline_fresh_minimum or args.baseline_recording_minimum
+            or args.after is not None or args.recording_after is not None
+        )
     ):
         parser.error("--minimum-cameras requires a nonnegative count and a coverage check")
     minimum = args.minimum_cameras or 0
@@ -282,13 +294,22 @@ if __name__ == "__main__":
             sys.exit(1)
         print(*sample)
         sys.exit(0)
+    if args.baseline_recording_minimum:
+        from app.config import settings
+
+        if not settings.recording_enabled:
+            if minimum:
+                sys.exit(1)
+            print(0)
+            sys.exit(0)
     try:
         heartbeat = json.load(sys.stdin)
     except (ValueError, OSError):
         sys.exit(1)
     now = time.time()
-    if args.baseline_fresh_minimum:
-        floor = baseline_fresh_minimum(heartbeat, now=now, configured=minimum)
+    if args.baseline_fresh_minimum or args.baseline_recording_minimum:
+        baseline = baseline_recording_minimum if args.baseline_recording_minimum else baseline_fresh_minimum
+        floor = baseline(heartbeat, now=now, configured=minimum)
         if floor is None:
             sys.exit(1)
         print(floor)

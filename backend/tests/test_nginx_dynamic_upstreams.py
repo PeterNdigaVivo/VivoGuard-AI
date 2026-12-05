@@ -60,6 +60,19 @@ def test_deploy_captures_pre_release_coverage_before_changing_services():
     assert 'exit 1' in deploy[baseline:set_minimum]
 
 
+def test_deploy_captures_recording_coverage_before_changing_services():
+    root = Path(__file__).resolve().parents[2]
+    deploy = (root / "scripts" / "deploy.sh").read_text()
+
+    running = deploy.index("docker compose ps --status running -q recorder")
+    baseline = deploy.index("--baseline-recording-minimum")
+    set_minimum = deploy.index('DEPLOY_MIN_RECORDING_CAMERAS="$live_recording_minimum"')
+    assert running < baseline < set_minimum < deploy.index("docker compose up -d postgres redis")
+    assert "GET vg:recording:health" in deploy[running:baseline]
+    assert 'if [ -n "$running_recorder" ]' in deploy[running:baseline]
+    assert 'exit 1' in deploy[baseline:set_minimum]
+
+
 def test_deploy_inference_timeout_uses_aggregate_diagnostics():
     root = Path(__file__).resolve().parents[2]
     deploy = (root / "scripts" / "deploy.sh").read_text()

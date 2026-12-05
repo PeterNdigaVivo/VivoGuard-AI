@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import time
@@ -137,6 +138,44 @@ def test_pre_release_inference_baseline_sets_a_validated_minimum(changes, age_se
     result = subprocess.run(
         command, input=json.dumps(health), text=True, capture_output=True,
         cwd=Path(__file__).resolve().parents[1], timeout=10, check=False,
+    )
+
+    assert result.returncode == (1 if expected is None else 0)
+    assert result.stdout.strip() == ("" if expected is None else str(expected))
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize(("change", "age", "enabled", "minimum", "expected"), [
+    ({}, 0, True, 0, 51),
+    ({}, 0, True, 55, 55),
+    ({"cameras_recording": 0}, 0, True, 0, 0),
+    ({"window_active": False, "cameras_recording": 0, "cameras_expected": 0}, 0, True, 0, 0),
+    ({"window_active": False}, 0, True, 0, None),
+    ({"cameras_recording": 82}, 0, True, 0, None),
+    ({"cameras_recording": True}, 0, True, 0, None),
+    ({"last_run_ts": True}, 0, True, 0, None),
+    ({}, 121, True, 0, None),
+    ({}, -60, True, 0, None),
+    (None, 0, True, 0, None),
+    (None, 0, False, 0, 0),
+    (None, 0, False, 1, None),
+])
+def test_pre_release_recording_baseline_preserves_valid_coverage(change, age, enabled, minimum, expected):
+    heartbeat = "" if change is None else json.dumps({
+        "last_run_ts": time.time() - age,
+        "window_active": True,
+        "cameras_expected": 81,
+        "cameras_recording": 51,
+        **change,
+    })
+    command = [
+        sys.executable, "-B", "-m", "app.utils.inference_recovery",
+        "--baseline-recording-minimum", "--minimum-cameras", str(minimum),
+    ]
+    result = subprocess.run(
+        command, input=heartbeat, text=True, capture_output=True,
+        cwd=Path(__file__).resolve().parents[1], timeout=10, check=False,
+        env={**os.environ, "RECORDING_ENABLED": str(enabled).lower()},
     )
 
     assert result.returncode == (1 if expected is None else 0)
