@@ -117,6 +117,33 @@ def test_post_restart_inference_cannot_pass_below_configured_minimum(threshold, 
     assert result.returncode == expected, result.stderr
 
 
+@pytest.mark.parametrize(("changes", "age_seconds", "minimum", "expected"), [
+    ({}, 0, 0, 8),
+    ({}, 0, 9, 9),
+    ({"critical_cameras_overdue": 2, "standard_cameras_overdue": 3}, 0, 1, 8),
+    ({"cameras_total": 0, "cameras_fresh": 0}, 0, 0, 0),
+    ({"cameras_fresh": True}, 0, 1, None),
+    ({"cameras_fresh": 11}, 0, 1, None),
+    ({"cameras_fresh": "8"}, 0, 1, None),
+    ({}, 121, 0, None),
+    ({}, -60, 0, None),
+])
+def test_pre_release_inference_baseline_sets_a_validated_minimum(changes, age_seconds, minimum, expected):
+    health = {**HEALTH, "last_run_ts": time.time() - age_seconds, **changes}
+    command = [
+        sys.executable, "-B", "-m", "app.utils.inference_recovery",
+        "--baseline-fresh-minimum", "--minimum-cameras", str(minimum),
+    ]
+    result = subprocess.run(
+        command, input=json.dumps(health), text=True, capture_output=True,
+        cwd=Path(__file__).resolve().parents[1], timeout=10, check=False,
+    )
+
+    assert result.returncode == (1 if expected is None else 0)
+    assert result.stdout.strip() == ("" if expected is None else str(expected))
+    assert result.stderr == ""
+
+
 def test_recovery_summary_prints_only_known_aggregate_fields():
     heartbeat = {
         **HEALTH, "last_run_ts": "invalid-timestamp", "cameras_fresh": "opaque-value",

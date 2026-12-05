@@ -32,6 +32,20 @@ def current_recording_heartbeat(raw: str | bytes | None, *, now: float) -> dict 
     return health if age is not None and 0 <= age < min(180, now) else None
 
 
+def baseline_fresh_minimum(health: object, *, now: float, configured: int) -> int | None:
+    """Raise the recovery floor to the current verified fresh-feed count."""
+    if not isinstance(health, dict) or isinstance(health.get("last_run_ts"), bool):
+        return None
+    age = _heartbeat_age(health, now)
+    if age is None or not 0 <= age <= INFERENCE_HEARTBEAT_MAX_AGE_SECONDS:
+        return None
+    total = health.get("cameras_total")
+    fresh = health.get("cameras_fresh")
+    if type(total) is not int or type(fresh) is not int or not 0 <= fresh <= total:
+        return None
+    return max(configured, fresh)
+
+
 def inference_recovered(
     health: object, *, now: float, after: int | None = None, min_fresh: int = 0,
 ) -> bool:
@@ -225,6 +239,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--summary", action="store_true")
+    mode.add_argument("--baseline-fresh-minimum", action="store_true",
+                      help="print the greater of current fresh coverage and the configured minimum")
     mode.add_argument("--after", type=int, metavar="UNIX_SECONDS",
                       help="require a heartbeat written after service recreation")
     mode.add_argument(
@@ -237,13 +253,14 @@ if __name__ == "__main__":
                         help="print the reason a release sample or recorder check failed")
     parser.add_argument(
         "--minimum-cameras", type=int,
-        help="minimum fresh feeds for --after or active recordings for --recording-after",
+        help="minimum fresh feeds for inference checks or active recordings for --recording-after",
     )
     args = parser.parse_args()
     if args.minimum_cameras is not None and (
-        args.minimum_cameras < 0 or (args.after is None and args.recording_after is None)
+        args.minimum_cameras < 0
+        or not (args.baseline_fresh_minimum or args.after is not None or args.recording_after is not None)
     ):
-        parser.error("--minimum-cameras requires a nonnegative count and a post-restart check")
+        parser.error("--minimum-cameras requires a nonnegative count and a coverage check")
     minimum = args.minimum_cameras or 0
     if args.explain and args.release_sample is None and args.recording_after is None:
         parser.error("--explain requires --release-sample or --recording-after")
@@ -270,7 +287,12 @@ if __name__ == "__main__":
     except (ValueError, OSError):
         sys.exit(1)
     now = time.time()
-    if args.summary:
+    if args.baseline_fresh_minimum:
+        floor = baseline_fresh_minimum(heartbeat, now=now, configured=minimum)
+        if floor is None:
+            sys.exit(1)
+        print(floor)
+    elif args.summary:
         if not isinstance(heartbeat, dict):
             sys.exit(1)
         print("latest inference health: " + json.dumps(recovery_summary(heartbeat, now=now)))

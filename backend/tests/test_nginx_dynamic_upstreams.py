@@ -47,6 +47,19 @@ def test_deploy_gate_uses_a_cutoff_after_application_recreation():
     assert deploy.index("Deployment camera minimums must be nonnegative integers") < start
 
 
+def test_deploy_captures_pre_release_coverage_before_changing_services():
+    root = Path(__file__).resolve().parents[2]
+    deploy = (root / "scripts" / "deploy.sh").read_text()
+
+    running = deploy.index("docker compose ps --status running -q worker-inference")
+    baseline = deploy.index("--baseline-fresh-minimum")
+    set_minimum = deploy.index('DEPLOY_MIN_FRESH_CAMERAS="$live_fresh_minimum"')
+    assert deploy.index('docker compose build "${app_services[@]:1}"') < running
+    assert running < baseline < set_minimum < deploy.index("docker compose up -d postgres redis")
+    assert 'if [ -n "$running_inference" ]' in deploy[running:baseline]
+    assert 'exit 1' in deploy[baseline:set_minimum]
+
+
 def test_deploy_inference_timeout_uses_aggregate_diagnostics():
     root = Path(__file__).resolve().parents[2]
     deploy = (root / "scripts" / "deploy.sh").read_text()

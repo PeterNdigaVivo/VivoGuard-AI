@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # Site-specific minimums for fresh inference feeds and in-window recordings.
-# Leaving either unset uses the normal recovery checks for that service.
+# Redeployments also preserve the current fresh inference feed count.
 DEPLOY_MIN_FRESH_CAMERAS=${DEPLOY_MIN_FRESH_CAMERAS-0}
 DEPLOY_MIN_RECORDING_CAMERAS=${DEPLOY_MIN_RECORDING_CAMERAS-0}
 if [[ ! "$DEPLOY_MIN_FRESH_CAMERAS" =~ ^[0-9]+$ ||
@@ -62,6 +62,26 @@ docker compose build api
 
 echo "→ building remaining images"
 docker compose build "${app_services[@]:1}"
+
+# Measure the running fleet with the candidate's validator before replacing
+# any services. First installs have no running fleet to measure.
+if ! running_inference=$(docker compose ps --status running -q worker-inference); then
+  echo "Release preflight failed: cannot list inference workers" >&2
+  exit 1
+fi
+if [ -n "$running_inference" ]; then
+  if ! live_fresh_minimum=$(
+    docker compose exec -T redis redis-cli --raw GET vg:inference:health \
+      | docker compose run --rm --no-deps -T --entrypoint python api \
+        -m app.utils.inference_recovery --baseline-fresh-minimum \
+        --minimum-cameras "$DEPLOY_MIN_FRESH_CAMERAS"
+  ) || [[ ! "$live_fresh_minimum" =~ ^[0-9]+$ ]]; then
+    echo "Release preflight failed: current inference coverage could not be verified" >&2
+    exit 1
+  fi
+  DEPLOY_MIN_FRESH_CAMERAS="$live_fresh_minimum"
+  echo "→ minimum fresh inference feeds after restart: $DEPLOY_MIN_FRESH_CAMERAS"
+fi
 
 # 4. Start only stateful dependencies.  Keep the currently running API and
 # workers on the old image while the new schema is applied; migrations in a
